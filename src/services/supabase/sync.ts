@@ -1,6 +1,6 @@
 
 import { supabase } from './client.js'
-import type { Session, Message } from '../chat/types.js'
+import type { Session, Message, SessionSummary } from '../chat/types.js'
 
 /** 已成功同步的消息快照，用于避免重复上传 */
 const syncedMessages = new Map<string, string>()
@@ -197,4 +197,105 @@ export const syncSession = (session: Session): Promise<void> => {
   queuedSessions.set(session.id, session)
 
   return runQueuedSync(session.id)
+}
+
+
+/** 读取当前账号的云端会话列表。 */
+export const loadCloudSessionSummaries = async (): Promise<SessionSummary[]> => {
+  const { data: authData, error: authError } = await supabase.auth.getUser()
+  if (authError) throw authError
+  if (!authData.user) return []
+
+  const { data, error } = await supabase
+    .from('conversations')
+    .select('id,title,created_at,updated_at')
+    .order('updated_at', { ascending: false })
+
+  if (error) throw error
+
+  return (data ?? []).map((row) => ({
+    id: row.id,
+    title: row.title ?? '未命名会话',
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  }))
+}
+
+/** 分页读取云端完整会话，避免单次查询超过 Supabase 默认行数限制。 */
+export const loadCloudSession = async (id: string): Promise<Session | null> => {
+  const { data: authData, error: authError } = await supabase.auth.getUser()
+  if (authError) throw authError
+  if (!authData.user) throw new Error('请先登录云端账号')
+
+  const { data: conversation, error: conversationError } = await supabase
+    .from('conversations')
+    .select('id,title,created_at,updated_at,root_message_id')
+    .eq('id', id)
+    .maybeSingle()
+
+  if (conversationError) throw conversationError
+  if (!conversation) return null
+
+  const pageSize = 1000
+  const rows: any[] = []
+
+  for (let start = 0; ; start += pageSize) {
+    const { data, error } = await supabase
+      .from('messages')
+      .select('id,role,content,blocks,metadata,parent_id,selected_child_id,created_at,server_sequence')
+      .eq('conversation_id', id)
+      .order('server_sequence', { ascending: true })
+      .range(start, start + pageSize - 1)
+
+    if (error) throw error
+
+    const batch = data ?? []
+    rows.push(...batch)
+
+    if (batch.length < pageSize) break
+  }
+
+  const messages: Message[] = rows.map((row) => {
+    const metadata = row.metadata ?? {}
+
+    if (row.role === 'user') {
+      return {
+        id: row.id,
+        role: 'user',
+        content: row.content ?? '',
+        files: Array.isArray(metadata.files) ? metadata.files : [],
+        createdAt: Number(row.created_at),
+        parentId: row.parent_id ?? null,
+        selectedChildId: row.selected_child_id ?? undefined,
+      }
+    }
+
+    return {
+      id: row.id,
+      role: 'assistant',
+      createdAt: Number(row.created_at),
+      model: metadata.model ?? null,
+      thinking: metadata.thinking,
+      search: metadata.search,
+      latestReminder: metadata.latestReminder,
+      prefix: metadata.prefix ?? false,
+      status: metadata.status ?? 'done',
+      blocks: Array.isArray(row.blocks) ? row.blocks : [],
+      stopReason: metadata.stopReason,
+      stopDetails: metadata.stopDetails,
+      usage: metadata.usage,
+      error: metadata.error,
+      parentId: row.parent_id ?? null,
+      selectedChildId: row.selected_child_id ?? undefined,
+    } as Message
+  })
+
+  return {
+    id: conversation.id,
+    title: conversation.title ?? '未命名会话',
+    createdAt: Number(conversation.created_at),
+    updatedAt: Number(conversation.updated_at),
+    rootMessageId: conversation.root_message_id ?? null,
+    messages,
+  }
 }

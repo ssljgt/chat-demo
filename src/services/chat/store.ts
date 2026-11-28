@@ -31,7 +31,11 @@ import {
   type SessionSummary,
   type UserMessage,
 } from './types.js'
-import { syncSession } from '../supabase/sync.js'
+import {
+  syncSession,
+  loadCloudSessionSummaries,
+  loadCloudSession,
+} from '../supabase/sync.js'
 
 /** deepseek-flash 同时支持深度思考与图片输入 */
 const MODEL: ChatModel = 'deepseek-flash'
@@ -314,7 +318,25 @@ export const initChat = (): Promise<void> => {
   set({ initError: false })
   initTask = (async () => {
     try {
-      const summaries = await db.loadSessionSummaries()
+      const localSummaries = await db.loadSessionSummaries()
+      let summaries = localSummaries
+
+      // 云端读取失败不影响本地聊天启动。
+      try {
+        const cloudSummaries = await loadCloudSessionSummaries()
+        const merged = new Map(localSummaries.map((item) => [item.id, item]))
+
+        // 本地摘要优先；只把云端独有的会话补进列表。
+        for (const item of cloudSummaries) {
+          if (!merged.has(item.id)) {
+            merged.set(item.id, item)
+          }
+        }
+        summaries = [...merged.values()]
+      } catch (error) {
+        console.error('Cloud session list load failed:', error)
+      }
+
       if (epoch === historyEpoch) {
         set({ ready: true, sessions: sortSessions(summaries) })
       }
@@ -347,16 +369,24 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
   sessionLoads.set(id, load)
   load.promise = (async () => {
     try {
-      const stored = await db.loadSession(id)
+      let stored = await db.loadSession(id)
+
+      if (!stored) {
+        // 本地没有该会话时，从云端拉取完整消息并缓存到本地。
+        const cloudSession = await loadCloudSession(id)
+        if (!cloudSession) {
+          throw new Error(`Session ${id} is missing from local and cloud storage`)
+        }
+        await db.saveSession(cloudSession)
+        stored = cloudSession
+      }
+
       if (epoch !== historyEpoch || sessionLoads.get(id) !== load) {
         return
       }
       const summary = get().sessions.find((session) => session.id === id)
       if (!summary) {
         return
-      }
-      if (!stored) {
-        throw new Error(`Session ${id} is missing from local storage`)
       }
       const settled = settleInterrupted(normalizeSession(stored))
       // 读取期间可能已在列表重命名，保留最新元数据，不能让旧读取覆盖它。
