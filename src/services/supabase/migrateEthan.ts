@@ -111,10 +111,7 @@ const relativeEntryPath = entryPath.slice(
 )
 
     // 读取目标会话 JSON
-if (
-  relativeEntryPath === `chat_sessions/${TARGET_ID}.json` ||
-  entryPath.endsWith(`/chat_sessions/${TARGET_ID}.json`)
-) {
+if (entryPath.split('/').pop() === `${TARGET_ID}.json`) {
       const bytes = await readBytes(entry.stream)
 
       source = JSON.parse(
