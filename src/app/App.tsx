@@ -1,3 +1,4 @@
+
 import { useEffect } from 'react'
 import { useTranslate } from '../i18n/index.js'
 import { useSettings } from '../services/settings.js'
@@ -24,9 +25,18 @@ import { stopReadAloud } from '../services/speech/readAloud.js'
 import { CollapsedSider } from '../components/sider/CollapsedSider.js'
 import { closeMobileSider } from '../components/sider/mobileSiderState.js'
 import { MobileSider, Sider } from '../components/sider/Sider.js'
+import { MigrateEthan } from './MigrateEthan.js'
 import styles from './App.module.css'
 
 export const App = () => {
+  if (new URLSearchParams(window.location.search).get('migrate') === 'ethan') {
+    return <MigrateEthan />
+  }
+
+  return <ChatApp />
+}
+
+const ChatApp = () => {
   const t = useTranslate()
   const isMobile = useIsMobile()
   const locale = useSettings((state) => state.locale)
