@@ -247,7 +247,7 @@ if (!source || !local) {
   }
 
   // 整理所有消息
-  const rows = session.messages.map((message, index) => {
+  const rows = session.messages.map((message) => {
     const original = originalMessages.get(message.id)
     const sourceFragments = original?.fragments ?? []
 
@@ -258,7 +258,6 @@ if (!source || !local) {
       selected_child_id:
         idMap.get(message.selectedChildId ?? '') ?? null,
       created_at: message.createdAt,
-      server_sequence: index,
     }
 
     if (message.role === 'user') {
