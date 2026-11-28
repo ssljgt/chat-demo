@@ -99,16 +99,25 @@ export async function migrateEthanArchive(
   const sourceFiles = new Map<string, SourceFile>()
 
   let uploadedFiles = 0
+  const jsonPaths: string[] = []
 
   for await (const entry of readArchive(file)) {
-const entryPath = entry.path
-  .normalize('NFC')
-  .replace(/\\/g, '/')
-  .replace(/^(\.\/)+/, '')
+    let entryPath = entry.path
+      .normalize('NFC')
+      .split(String.fromCharCode(92))
+      .join('/')
 
-const relativeEntryPath = entryPath.slice(
-  entryPath.lastIndexOf('chat_sessions/'),
-)
+    while (entryPath.startsWith('./')) {
+      entryPath = entryPath.slice(2)
+    }
+
+    if (entryPath.toLowerCase().endsWith('.json')) {
+      jsonPaths.push(entryPath)
+    }
+
+    const markerIndex = entryPath.lastIndexOf('chat_sessions/')
+    const relativeEntryPath =
+      markerIndex >= 0 ? entryPath.slice(markerIndex) : entryPath
 
     // 读取目标会话 JSON
 if (entryPath.split('/').pop() === `${TARGET_ID}.json`) {
@@ -188,9 +197,11 @@ const fileId = local.images.get(relativeEntryPath)
     )
   }
 
-  if (!source || !local) {
-    throw new Error('ZIP 中没有找到目标 Ethan 会话文件')
-  }
+if (!source || !local) {
+  throw new Error(
+    `没有找到目标会话文件。ZIP 中读取到的 JSON 路径：${jsonPaths.slice(0, 30).join(' | ') || '没有读取到任何 JSON 文件'}`
+  )
+}
 
   const session = local.session
 
