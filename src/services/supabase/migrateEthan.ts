@@ -4,7 +4,7 @@ import { readArchive } from '../chat/history/zipReader.js'
 import { toLocalSession } from '../chat/history/toLocal.js'
 import type { SessionFile } from '../chat/history/format.js'
 
-const TARGET_ID = '15b73f7b-76dc-4cc2-bf2a-eee4293a86e8'
+const TARGET_ID = '15b73f7b-c728-4cc2-bf2a-eee4293a86e8'
 const BATCH_SIZE = 100
 
 type Progress = (message: string) => void
