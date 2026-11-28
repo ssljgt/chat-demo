@@ -101,10 +101,20 @@ export async function migrateEthanArchive(
   let uploadedFiles = 0
 
   for await (const entry of readArchive(file)) {
-    const entryPath = entry.path.normalize('NFC')
+const entryPath = entry.path
+  .normalize('NFC')
+  .replace(/\\/g, '/')
+  .replace(/^(\.\/)+/, '')
+
+const relativeEntryPath = entryPath.slice(
+  entryPath.lastIndexOf('chat_sessions/'),
+)
 
     // 读取目标会话 JSON
-    if (entryPath === `chat_sessions/${TARGET_ID}.json`) {
+if (
+  relativeEntryPath === `chat_sessions/${TARGET_ID}.json` ||
+  entryPath.endsWith(`/chat_sessions/${TARGET_ID}.json`)
+) {
       const bytes = await readBytes(entry.stream)
 
       source = JSON.parse(
@@ -141,7 +151,7 @@ export async function migrateEthanArchive(
     }
 
     // 只处理本会话中有明确映射的图片
-    const fileId = local.images.get(entryPath)
+const fileId = local.images.get(relativeEntryPath)
 
     if (!fileId) {
       await readBytes(entry.stream)
