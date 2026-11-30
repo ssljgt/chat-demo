@@ -56,12 +56,20 @@ const CloudAccountSetting = () => {
 
         if (!active) return
 
-        unsubscribe = onAuthStateChange((_event, session) => {
-          if (active) {
-            setCurrentEmail(session?.user?.email ?? null)
-            setChecking(false)
-          }
-        })
+        unsubscribe = onAuthStateChange((event, session) => {
+  if (!active) return
+
+  setCurrentEmail(session?.user?.email ?? null)
+  setChecking(false)
+
+  if (event === 'SIGNED_IN' && session) {
+    void import('../../services/chat/store.js')
+      .then(({ refreshCloudSessions }) => refreshCloudSessions())
+      .catch((error) => {
+        console.error('Refresh cloud sessions failed:', error)
+      })
+  }
+})
       } catch {
         if (active) {
           setCurrentEmail(null)

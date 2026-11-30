@@ -354,6 +354,31 @@ export const initChat = (): Promise<void> => {
   return initTask
 }
 
+/** 登录成功后重新合并本地与云端会话列表 */
+export const refreshCloudSessions = async (): Promise<void> => {
+  const epoch = historyEpoch
+
+  try {
+    const localSummaries = await db.loadSessionSummaries()
+    const cloudSummaries = await loadCloudSessionSummaries()
+
+    if (epoch !== historyEpoch) return
+
+    const merged = new Map(localSummaries.map((item) => [item.id, item]))
+
+    // 保留本地会话，只补入云端独有的会话。
+    for (const item of cloudSummaries) {
+      if (!merged.has(item.id)) {
+        merged.set(item.id, item)
+      }
+    }
+
+    set({ sessions: sortSessions([...merged.values()]) })
+  } catch (error) {
+    console.error('Cloud session refresh failed:', error)
+  }
+}
+
 /** 同一会话合并并发读取；切换只改变 activeId，旧请求不会把界面切回去。 */
 const ensureSessionLoaded = (id: string): Promise<void> => {
   if (getSession(id)) {
