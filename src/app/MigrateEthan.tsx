@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react'
 import { supabase } from '../services/supabase/client.js'
 import { migrateEthanArchive } from '../services/supabase/migrateEthan.js'
+import { refreshCloudSession } from '../services/chat/store.js'
 
 export const MigrateEthan = () => {
   const [file, setFile] = useState<File | null>(null)
@@ -29,10 +30,24 @@ export const MigrateEthan = () => {
 
     try {
       const migrated = await migrateEthanArchive(file, setProgress)
-      setResult(
-        `迁移完成！消息：${migrated.messageCount} 条；上传图片附件：${migrated.attachmentCount} 个。`,
-      )
-      setProgress('全部完成')
+
+      setProgress('云端迁移完成，正在刷新本地会话……')
+
+      try {
+        await refreshCloudSession('15b73f7b-c728-4cc2-bbf2-eee4293a86e8')
+
+        setResult(
+          `迁移及刷新完成！消息：${migrated.messageCount} 条；上传图片附件：${migrated.attachmentCount} 个。`,
+        )
+        setProgress('全部完成')
+      } catch (refreshError) {
+        setResult(
+          `云端迁移已成功！消息：${migrated.messageCount} 条；上传图片附件：${migrated.attachmentCount} 个。`,
+        )
+        setError(
+          `但本地会话刷新失败：${refreshError instanceof Error ? refreshError.message : String(refreshError)}`,
+        )
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {

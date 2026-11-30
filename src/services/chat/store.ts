@@ -528,6 +528,82 @@ export const selectSession = (id: string) => {
   }
 }
 
+/** 从云端强制刷新指定会话，并同步更新本地缓存。 */
+export const refreshCloudSession = async (id: string): Promise<void> => {
+  const TARGET_ID = '15b73f7b-c728-4cc2-bf2a-eee4293a86e8'
+
+  if (
+    id !== TARGET_ID ||
+    get().importingHistory ||
+    deletingSessions.has(id) ||
+    getStreamController(id) ||
+    unsavedSessions.has(id)
+  ) {
+    throw new Error('当前会话暂时无法刷新')
+  }
+
+  // 等待该会话已有的读取任务结束，避免并发覆盖。
+  const pending = sessionLoads.get(id)
+  if (pending) {
+    await pending.promise
+  }
+
+  const epoch = historyEpoch
+  const load = { promise: Promise.resolve() }
+  sessionLoads.set(id, load)
+
+  load.promise = (async () => {
+    try {
+      const cloudSession = await loadCloudSession(id)
+
+      if (!cloudSession) {
+        throw new Error('云端没有找到该会话')
+      }
+
+      const cloudFiles = await loadCloudSessionFiles(cloudSession)
+
+      if (epoch !== historyEpoch || get().importingHistory) {
+        return
+      }
+
+      // 更新本地会话及附件，不删除其他会话。
+      await db.saveSession(cloudSession, cloudFiles)
+
+      if (epoch !== historyEpoch || get().importingHistory) {
+        return
+      }
+
+      const session = settleInterrupted(normalizeSession(cloudSession))
+      const summary = toSessionSummary(session)
+
+      touchSession(id)
+
+      set((state) => ({
+        sessions: sortSessions([
+          summary,
+          ...state.sessions.filter((item) => item.id !== id),
+        ]),
+        sessionCache: {
+          ...state.sessionCache,
+          [id]: session,
+        },
+        sessionLoadErrors: {
+          ...state.sessionLoadErrors,
+          [id]: false,
+        },
+      }))
+
+      trimSessionCache()
+    } finally {
+      if (sessionLoads.get(id) === load) {
+        sessionLoads.delete(id)
+      }
+    }
+  })()
+
+  await load.promise
+}
+
 export const renameSession = (id: string, title: string) => {
   if (get().importingHistory || deletingSessions.has(id)) {
     return
