@@ -140,3 +140,77 @@ export async function generateConversationSummary(input: {
 
   return summary
 }
+
+
+export type SummaryCheckpoint = {
+  id: string
+  user_id: string
+  conversation_id: string
+  checkpoint_number: number
+  covered_through_sequence: number
+  source_message_count: number
+  summary_text: string
+  source_path_key: string
+  created_at: string
+}
+
+/** 读取会话检查点，最新的排在前面 */
+export async function loadSummaryCheckpoints(
+  conversationId: string
+): Promise<SummaryCheckpoint[]> {
+  const { data: userData, error: userError } =
+    await supabase.auth.getUser()
+
+  if (userError) throw userError
+  if (!userData.user) return []
+
+  const { data, error } = await supabase
+    .from('conversation_summary_checkpoints')
+    .select('*')
+    .eq('user_id', userData.user.id)
+    .eq('conversation_id', conversationId)
+    .order('checkpoint_number', { ascending: false })
+
+  if (error) throw error
+  return (data ?? []) as SummaryCheckpoint[]
+}
+
+/** 保存检查点，不覆盖其他检查点 */
+export async function saveSummaryCheckpoint(input: {
+  conversationId: string
+  checkpointNumber: number
+  summaryText: string
+  coveredThroughSequence: number
+  sourceMessageCount: number
+  sourcePathKey: string
+}): Promise<SummaryCheckpoint> {
+  const { data: userData, error: userError } =
+    await supabase.auth.getUser()
+
+  if (userError) throw userError
+  if (!userData.user) {
+    throw new Error('保存检查点前请先登录')
+  }
+
+  const { data, error } = await supabase
+    .from('conversation_summary_checkpoints')
+    .upsert(
+      {
+        user_id: userData.user.id,
+        conversation_id: input.conversationId,
+        checkpoint_number: input.checkpointNumber,
+        summary_text: input.summaryText,
+        covered_through_sequence: input.coveredThroughSequence,
+        source_message_count: input.sourceMessageCount,
+        source_path_key: input.sourcePathKey,
+      },
+      {
+        onConflict: 'user_id,conversation_id,checkpoint_number,source_path_key',
+      }
+    )
+    .select('*')
+    .single()
+
+  if (error) throw error
+  return data as SummaryCheckpoint
+}

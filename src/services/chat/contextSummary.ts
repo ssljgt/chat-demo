@@ -2,6 +2,8 @@ import {
   generateConversationSummary,
   loadConversationSummary,
   saveConversationSummary,
+  loadSummaryCheckpoints,
+  saveSummaryCheckpoint,
 } from '../supabase/summaries.js'
 import { loadCloudMessageSequences } from '../supabase/sync.js'
 import {
@@ -10,7 +12,6 @@ import {
   isSummaryHistorySupported,
   pathKey,
   splitSummaryHistory,
-  shouldGenerateSummary,
 } from './contextLogic.js'
 import type { Message } from './types.js'
 
@@ -18,11 +19,8 @@ const RECENT_MESSAGE_LIMIT = 5
 const SUMMARY_BATCH_ROUNDS = 40
 const SUMMARY_UPDATE_THRESHOLD = 2
 
-type ExistingSummary = {
-  summary_text: string
-  summary_version: number
-  source_path_key?: string
-}
+// 测试阶段为 10 条消息；正式阶段改为 1500。
+const CHECKPOINT_INTERVAL = 10
 
 type PreparedContext = {
   history: Message[]
@@ -34,7 +32,6 @@ function messageText(message: Message): string {
     const attachments = (message.files ?? [])
       .map(file => `[附件：${file.name}]`)
       .join('\n')
-
     return [message.content, attachments].filter(Boolean).join('\n')
   }
 
@@ -42,6 +39,36 @@ function messageText(message: Message): string {
     .filter(block => block.type === 'text' && typeof block.text === 'string')
     .map(block => 'text' in block ? block.text : '')
     .join('\n')
+}
+
+async function summarizeRounds(args: {
+  apiKey: string
+  model: string
+  previousSummary?: string
+  rounds: Array<[Message, Message]>
+}): Promise<string> {
+  let summary = args.previousSummary ?? ''
+
+  for (
+    let start = 0;
+    start < args.rounds.length;
+    start += SUMMARY_BATCH_ROUNDS
+  ) {
+    const batch = args.rounds.slice(start, start + SUMMARY_BATCH_ROUNDS)
+    const messages = batch.flatMap(([user, assistant]) => [
+      { role: 'user' as const, content: messageText(user) },
+      { role: 'assistant' as const, content: messageText(assistant) },
+    ])
+
+    summary = await generateConversationSummary({
+      apiKey: args.apiKey,
+      model: args.model,
+      ...(summary ? { previousSummary: summary } : {}),
+      messages,
+    })
+  }
+
+  return summary.trim()
 }
 
 export async function prepareConversationContext(args: {
@@ -58,102 +85,161 @@ export async function prepareConversationContext(args: {
   if (!split) return null
 
   const { older, recent } = split
-
-  // 与原请求共用轮次判定；不支持的旧历史不进行压缩。
   if (!isSummaryHistorySupported(older)) return null
 
-
-  let existing: ExistingSummary | null = null
-  let coveredEnd = 0
-
   try {
-    const loaded = await loadConversationSummary(conversationId)
-    if (loaded) existing = loaded as ExistingSummary
-
     const sequences = await loadCloudMessageSequences(conversationId)
 
-    // 序号不完整时不压缩，避免摘要遗漏尚未同步的消息
     if (older.some(message => !sequences.has(message.id))) return null
 
-    const existingKey = existing?.source_path_key ?? ''
+    const [checkpoints, existingDelta] = await Promise.all([
+      loadSummaryCheckpoints(conversationId),
+      loadConversationSummary(conversationId),
+    ])
 
-    // 只接受当前分支路径中确实存在的旧摘要前缀
-    if (existingKey) {
-      coveredEnd = findCoveredEnd(older, existingKey)
-    }
+    // 仅使用当前历史路径上的检查点。
+    let checkpoint = null as (typeof checkpoints)[number] | null
+    let checkpointEnd = 0
 
-    const validExisting = coveredEnd > 0 && !!existing?.summary_text
-    const pending = older.slice(coveredEnd)
-
-    if (!shouldGenerateSummary(
-      older.length,
-      pending.length,
-      validExisting,
-      SUMMARY_UPDATE_THRESHOLD,
-    )) {
-      if (validExisting) {
-        return {
-          summaryText: existing!.summary_text,
-          history: [...pending, ...recent],
-        }
+    for (const candidate of checkpoints) {
+      const end = findCoveredEnd(older, candidate.source_path_key)
+      if (end > checkpointEnd) {
+        checkpoint = candidate
+        checkpointEnd = end
       }
-      return null
     }
 
-    const pendingRounds = getContextRounds(pending)
-    if (pendingRounds.flat().length !== pending.length) return null
-
-    let summaryText = validExisting ? existing!.summary_text : ''
-
+    // 找到不超过当前历史长度、且确实位于完整问答轮次边界的检查点。
+    let targetEnd = 0
     for (
-      let start = 0;
-      start < pendingRounds.length;
-      start += SUMMARY_BATCH_ROUNDS
+      let end = CHECKPOINT_INTERVAL;
+      end <= older.length;
+      end += CHECKPOINT_INTERVAL
     ) {
-      const batch = pendingRounds.slice(start, start + SUMMARY_BATCH_ROUNDS)
+      const prefix = older.slice(0, end)
+      if (
+        prefix.length % 2 === 0 &&
+        getContextRounds(prefix).flat().length === prefix.length
+      ) {
+        targetEnd = end
+      }
+    }
 
-      const messages = batch.flatMap(([user, assistant]) => [
-        { role: 'user' as const, content: messageText(user) },
-        { role: 'assistant' as const, content: messageText(assistant) },
-      ])
+    let checkpointChanged = false
 
-      summaryText = await generateConversationSummary({
+    if (targetEnd > checkpointEnd) {
+      const checkpointRounds = getContextRounds(
+        older.slice(checkpointEnd, targetEnd)
+      )
+
+      if (
+        checkpointRounds.length === 0 ||
+        checkpointRounds.flat().length !== targetEnd - checkpointEnd
+      ) {
+        return null
+      }
+
+      const newCheckpointText = await summarizeRounds({
         apiKey,
         model,
-        ...(summaryText ? { previousSummary: summaryText } : {}),
-        messages,
+        ...(checkpoint?.summary_text
+          ? { previousSummary: checkpoint.summary_text }
+          : {}),
+        rounds: checkpointRounds,
+      })
+
+      if (!newCheckpointText) return null
+
+      const coveredMessages = older.slice(0, targetEnd)
+      const maxSequence = Math.max(
+        ...coveredMessages.map(message => sequences.get(message.id) ?? 0)
+      )
+
+      checkpoint = await saveSummaryCheckpoint({
+        conversationId,
+        checkpointNumber: targetEnd / CHECKPOINT_INTERVAL,
+        summaryText: newCheckpointText,
+        coveredThroughSequence: maxSequence,
+        sourceMessageCount: targetEnd,
+        sourcePathKey: pathKey(coveredMessages),
+      })
+
+      checkpointEnd = targetEnd
+      checkpointChanged = true
+    }
+
+    // 检查点一旦前进，旧增量必须作废并从新检查点之后重新计算。
+    let deltaText = ''
+    let deltaEnd = checkpointEnd
+
+    if (!checkpointChanged && existingDelta?.summary_text) {
+      const existingEnd = findCoveredEnd(
+        older,
+        existingDelta.source_path_key
+      )
+
+      if (existingEnd > checkpointEnd) {
+        deltaText = existingDelta.summary_text
+        deltaEnd = existingEnd
+      }
+    }
+
+    const pending = older.slice(deltaEnd)
+
+    if (pending.length >= SUMMARY_UPDATE_THRESHOLD) {
+      const pendingRounds = getContextRounds(pending)
+
+      if (
+        pendingRounds.length === 0 ||
+        pendingRounds.flat().length !== pending.length
+      ) {
+        return null
+      }
+
+      const updatedDelta = await summarizeRounds({
+        apiKey,
+        model,
+        ...(deltaText ? { previousSummary: deltaText } : {}),
+        rounds: pendingRounds,
+      })
+
+      if (!updatedDelta) return null
+
+      deltaText = updatedDelta
+      deltaEnd = older.length
+
+      const coveredMessages = older.slice(checkpointEnd, deltaEnd)
+      const maxSequence = Math.max(
+        ...coveredMessages.map(message => sequences.get(message.id) ?? 0)
+      )
+
+      await saveConversationSummary({
+        conversationId,
+        summaryText: deltaText,
+        coveredThroughSequence: maxSequence,
+        sourceMessageCount: coveredMessages.length,
+        sourcePathKey: pathKey(older.slice(0, deltaEnd)),
       })
     }
 
-    if (!summaryText.trim()) return null
-
-    const maxSequence = Math.max(
-      ...older.map(message => sequences.get(message.id) ?? 0)
-    )
-
-    await saveConversationSummary({
-      conversationId,
-      summaryText,
-      coveredThroughSequence: maxSequence,
-      sourceMessageCount: older.length,
-      sourcePathKey: pathKey(older),
-    })
+    const combinedSummary = [
+      checkpoint?.summary_text
+        ? `[固定检查点摘要]\n${checkpoint.summary_text}`
+        : '',
+      deltaText
+        ? `[检查点之后的增量摘要]\n${deltaText}`
+        : '',
+    ].filter(Boolean).join('\n\n')
 
     return {
-      summaryText,
-      history: recent,
+      summaryText: combinedSummary || null,
+      history: [...older.slice(deltaEnd), ...recent],
     }
   } catch (error) {
-    console.warn('[context-summary] Summary unavailable; using original history.', error)
-
-    // 已有摘要仍匹配当前分支时，可以安全使用它；未覆盖部分继续发送原文
-    if (existing?.summary_text && coveredEnd > 0) {
-      return {
-        summaryText: existing.summary_text,
-        history: [...older.slice(coveredEnd), ...recent],
-      }
-    }
-
+    console.warn(
+      '[context-summary] Summary unavailable; using original history.',
+      error
+    )
     return null
   }
 }

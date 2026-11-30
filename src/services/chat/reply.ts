@@ -300,8 +300,15 @@ export const toRequestMessages = (
 ): MessageParam[] => {
   const messages: MessageParam[] = []
 
+  // 摘要放在滚动历史之前，使固定检查点成为请求的稳定前缀。
+  if (summaryText?.trim()) {
+    messages.push({
+      role: 'user',
+      content: summaryText,
+    })
+  }
+
   for (const [user, reply] of getContextRounds(history)) {
-    // 历史提问没有文字、附件也都没有 serverId 时，提问为空，连同回答一起省略。
     if (!user.content && toFileBlocks(user.files).length === 0) {
       continue
     }
@@ -312,22 +319,14 @@ export const toRequestMessages = (
     )
   }
 
-  if (summaryText?.trim()) {
-    messages.push({
-      role: 'user',
-      content: `[较早历史摘要，仅作背景参考]\n${summaryText}`,
-    })
-  }
-
   messages.push(toUserParam(question, latestReminder))
 
   if (prefix?.prefix) {
     const assistant = toAssistantParam(prefix, true, thinking)
 
-    // 没有非空白正文或有效思考时直接重发原问题，避免服务端拒绝空 Prefill。
     if (
       assistant.content.some(
-        (block) =>
+        block =>
           (block.type === 'text' && block.text.trim()) ||
           (block.type === 'thinking' && block.thinking.trim())
       )
