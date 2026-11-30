@@ -56,6 +56,27 @@ export const MigrateEthan = () => {
     }
   }
 
+  const refreshOnly = async () => {
+    if (running) return
+
+    setRunning(true)
+    setError('')
+    setResult('')
+    setProgress('正在从云端刷新 Ethan 会话……')
+
+    try {
+      await refreshCloudSession('15b73f7b-c728-4cc2-bf2a-eee4293a86e8')
+      setResult('本地会话刷新成功！')
+      setProgress('刷新完成')
+    } catch (err) {
+      setError(
+        `本地会话刷新失败：${err instanceof Error ? err.message : String(err)}`,
+      )
+    } finally {
+      setRunning(false)
+    }
+  }
+
   return (
     <main style={{
       maxWidth: 680,
@@ -96,6 +117,24 @@ export const MigrateEthan = () => {
         {file ? (
           <p>已选择：{file.name}（{(file.size / 1024 / 1024).toFixed(1)} MB）</p>
         ) : null}
+
+        <button
+          type="button"
+          disabled={running || authLoading || !userEmail}
+          onClick={() => void refreshOnly()}
+          style={{
+            marginTop: 18,
+            marginRight: 12,
+            padding: '10px 22px',
+            border: '1px solid #222',
+            borderRadius: 7,
+            background: '#fff',
+            color: '#222',
+            cursor: 'pointer',
+          }}
+        >
+          {running ? '正在处理……' : '只刷新本地会话'}
+        </button>
 
         <button
           type="button"
