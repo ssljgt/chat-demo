@@ -1,3 +1,5 @@
+import { getContextRounds } from './contextLogic.js'
+export { getReplyText, getContextRounds } from './contextLogic.js'
 import type {
   AssistantBlockParam,
   FileBlockParam,
@@ -164,15 +166,6 @@ export const settleReply = (
 })
 
 /** 回复里所有文本块拼起来，用于复制与判断是否有回答 */
-export const getReplyText = (reply: AssistantMessage) =>
-  reply.blocks.map((block) => (block.type === 'text' ? block.text : '')).join('')
-
-/**
- * 只有正常达到输出上限或被停止的回复可续写，报错回复不能续写。
- * 末条限制由调用方判断，拒绝和客户端工具调用不能续写。
- * 本轮含服务端工具调用或结果（含 READ_LINK 和孤立结果块）的回复不能续写。
- * 服务端模板提示不能作为续写前缀。
- */
 export const canContinueReply = (reply: AssistantMessage): boolean => {
   if (
     !reply.prefix ||
@@ -198,15 +191,6 @@ export const canContinueReply = (reply: AssistantMessage): boolean => {
  * 已结束或停止且有回答文本的回复才放进上下文；被安全拒绝的轮次不回传。
  * 服务端模板提示不进入上下文。
  */
-const isUsableReply = (message: Message): message is AssistantMessage =>
-  message.role === 'assistant' &&
-  (message.status === 'done' || message.status === 'stopped') &&
-  message.stopReason !== 'refusal' &&
-  !message.blocks.some((block) => block.type === 'text' && block.isTemplate) &&
-  getReplyText(message) !== ''
-
-
-/** 有文件时用内容块数组；时间快照追加在用户文本末尾，不影响附件 */
 const toUserParam = (
   { content, files }: UserMessage,
   reminder?: string
@@ -305,22 +289,7 @@ const toAssistantParam = (
 }
 
 /** 历史中会进入请求上下文的轮次：提问后紧跟可用回答的才保留 */
-export const getContextRounds = (history: Message[]): [UserMessage, AssistantMessage][] => {
-  const rounds: [UserMessage, AssistantMessage][] = []
-  for (let i = 0; i + 1 < history.length; i++) {
-    const [user, reply] = [history[i], history[i + 1]]
-    if (user.role === 'user' && isUsableReply(reply)) {
-      rounds.push([user, reply])
-      i++
-    }
-  }
-  return rounds
-}
 
-/**
- * 把会话转成请求的 messages：只保留「提问 + 有回答的回复」成对的轮次，最后接上本轮提问。
- * 失败或没有回答的轮次不进上下文。续写时末尾再带上本轮 assistant。
- */
 export const toRequestMessages = (
   history: Message[],
   question: UserMessage,

@@ -392,3 +392,38 @@ export const loadCloudSession = async (id: string): Promise<Session | null> => {
     messages,
   }
 }
+
+
+/** 读取当前用户指定会话的云端消息序号，用于摘要覆盖范围校验。 */
+export const loadCloudMessageSequences = async (
+  conversationId: string
+): Promise<Map<string, number>> => {
+  const { data: userData, error: userError } = await supabase.auth.getUser()
+  if (userError) throw userError
+  if (!userData.user) return new Map()
+
+  const sequences = new Map<string, number>()
+  const pageSize = 1000
+
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await supabase
+      .from('messages')
+      .select('id,server_sequence')
+      .eq('conversation_id', conversationId)
+      .eq('user_id', userData.user.id)
+      .order('server_sequence', { ascending: true })
+      .range(from, from + pageSize - 1)
+
+    if (error) throw error
+
+    for (const row of data ?? []) {
+      if (typeof row.server_sequence === 'number') {
+        sequences.set(row.id, row.server_sequence)
+      }
+    }
+
+    if (!data || data.length < pageSize) break
+  }
+
+  return sequences
+}

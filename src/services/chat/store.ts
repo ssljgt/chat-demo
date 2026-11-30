@@ -1,3 +1,4 @@
+import { prepareConversationContext } from './contextSummary.js'
 import { create } from 'zustand'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
@@ -1146,8 +1147,16 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         persist(sessionId)
-        const messages = toRequestMessages(
-          prepared.history,
+        const contextPreparation = await prepareConversationContext({
+        conversationId: sessionId,
+        history: prepared.history,
+        apiKey: useSettings.getState().apiKey ?? '',
+        model: initial.model ?? MODEL,
+      })
+      const contextHistory = contextPreparation?.history ?? prepared.history
+      const contextSummary = contextPreparation?.summaryText ?? null
+      const messages = toRequestMessages(
+        contextHistory,
           prepared.question,
           prepared.prefix,
           initial.thinking ?? false,
@@ -1160,7 +1169,12 @@ const events = streamMessage(
   {
     model: initial.model ?? MODEL,
 
-    system: SYSTEM_PROMPT,
+    system: contextSummary
+          ? `${SYSTEM_PROMPT}
+
+[较早历史摘要，仅作背景参考]
+${contextSummary}`
+          : SYSTEM_PROMPT,
 
     messages,
     thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
