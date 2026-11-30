@@ -261,10 +261,18 @@ if (!source || !local) {
     }
 
     if (message.role === 'user') {
-      const files = message.files.map((item) => ({
-        ...item,
-        storagePath: storagePaths.get(item.id) ?? null,
-      }))
+  const files = message.files.map((item) => {
+  const sourceFile = sourceFiles.get(item.id)
+
+  return {
+    ...item,
+    storagePath:
+      storagePaths.get(item.id) ??
+      (sourceFile
+        ? `${user.id}/${TARGET_ID}/${item.id}_${safeName(sourceFile.file_name || item.id)}`
+        : null),
+  }
+})
 
       return {
         ...common,
