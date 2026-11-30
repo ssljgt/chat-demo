@@ -532,14 +532,16 @@ export const selectSession = (id: string) => {
 export const refreshCloudSession = async (id: string): Promise<void> => {
   const TARGET_ID = '15b73f7b-c728-4cc2-bf2a-eee4293a86e8'
 
-  if (
-    id !== TARGET_ID ||
-    get().importingHistory ||
-    deletingSessions.has(id) ||
-    getStreamController(id) ||
-    unsavedSessions.has(id)
-  ) {
-    throw new Error('当前会话暂时无法刷新')
+    const blockedReasons = [
+    id !== TARGET_ID ? '会话 ID 不匹配' : '',
+    get().importingHistory ? '正在导入历史记录' : '',
+    deletingSessions.has(id) ? '会话正在删除' : '',
+    getStreamController(id) ? '会话正在生成回复' : '',
+    unsavedSessions.has(id) ? '会话存在未保存内容' : '',
+  ].filter(Boolean)
+
+  if (blockedReasons.length > 0) {
+    throw new Error(blockedReasons.join('；'))
   }
 
   // 等待该会话已有的读取任务结束，避免并发覆盖。
