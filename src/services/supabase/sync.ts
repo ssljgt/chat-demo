@@ -410,7 +410,6 @@ export const loadCloudMessageSequences = async (
       .from('messages')
       .select('id,server_sequence')
       .eq('conversation_id', conversationId)
-      .eq('user_id', userData.user.id)
       .order('server_sequence', { ascending: true })
       .range(from, from + pageSize - 1)
 
