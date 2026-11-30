@@ -34,7 +34,8 @@ export const MigrateEthan = () => {
       setProgress('云端迁移完成，正在刷新本地会话……')
 
       try {
-        await refreshCloudSession('15b73f7b-c728-4cc2-bbf2-eee4293a86e8')
+      await refreshCloudSession('15b73f7b-c728-4cc2-bf2a-eee4293a86e8')
+        
 
         setResult(
           `迁移及刷新完成！消息：${migrated.messageCount} 条；上传图片附件：${migrated.attachmentCount} 个。`,
