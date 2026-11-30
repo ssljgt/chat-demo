@@ -22,6 +22,10 @@ const SUMMARY_UPDATE_THRESHOLD = 2
 // 测试阶段为 10 条消息；正式阶段改为 1500。
 const CHECKPOINT_INTERVAL = 10
 
+function isSummaryTemporarilyDisabled(): boolean {
+  return true
+}
+
 type PreparedContext = {
   history: Message[]
   summaryText: string | null
@@ -78,6 +82,9 @@ export async function prepareConversationContext(args: {
   model: string
 }): Promise<PreparedContext | null> {
   const { conversationId, history, apiKey, model } = args
+
+  // 临时关闭摘要压缩，保留完整原始对话历史。
+  if (isSummaryTemporarilyDisabled()) return null
 
   if (history.length <= RECENT_MESSAGE_LIMIT || !apiKey) return null
 
