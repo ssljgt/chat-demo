@@ -241,7 +241,10 @@ export const pauseSessionSync = async (
 }
 
 
-/** 从 Supabase Storage 下载会话中的附件原件 */
+/**
+ * 从 Supabase Storage 下载会话中的附件原件。
+ * 单个文件不存在时跳过，不影响整个会话刷新。
+ */
 export const loadCloudSessionFiles = async (
   session: Session,
 ): Promise<Array<{ id: string; blob: Blob }>> => {
@@ -261,23 +264,33 @@ export const loadCloudSessionFiles = async (
     }
   }
 
-  return Promise.all(
-    [...files.entries()].map(async ([id, storagePath]) => {
-      const { data, error } = await supabase.storage
-        .from('chat-attachments')
-        .download(storagePath)
+  const downloaded: Array<{ id: string; blob: Blob }> = []
 
-      if (error) {
-        throw new Error(`图片下载失败：${storagePath}：${error.message}`)
+  for (const [id, storagePath] of files.entries()) {
+    const { data, error } = await supabase.storage
+      .from('chat-attachments')
+      .download(storagePath)
+
+    if (error) {
+      const statusCode = (error as { statusCode?: string }).statusCode
+
+      if (statusCode === '404' || /object not found/i.test(error.message)) {
+        console.warn('云端附件不存在，已跳过：', storagePath)
+        continue
       }
 
-      if (!data) {
-        throw new Error(`图片下载为空：${storagePath}`)
-      }
+      throw new Error(`图片下载失败：${storagePath}：${error.message}`)
+    }
 
-      return { id, blob: data }
-    }),
-  )
+    if (!data) {
+      console.warn('云端附件为空，已跳过：', storagePath)
+      continue
+    }
+
+    downloaded.push({ id, blob: data })
+  }
+
+  return downloaded
 }
 
 /** 读取当前账号的云端会话列表。 */
