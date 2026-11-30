@@ -258,6 +258,7 @@ if (!source || !local) {
       selected_child_id:
         idMap.get(message.selectedChildId ?? '') ?? null,
       created_at: message.createdAt,
+      server_sequence: session.messages.indexOf(message) + 1,
     }
 
     if (message.role === 'user') {
