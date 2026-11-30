@@ -35,6 +35,7 @@ import {
   syncSession,
   loadCloudSessionSummaries,
   loadCloudSession,
+  loadCloudSessionFiles,
 } from '../supabase/sync.js'
 
 /** deepseek-flash 同时支持深度思考与图片输入 */
@@ -402,7 +403,8 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
         if (!cloudSession) {
           throw new Error(`Session ${id} is missing from local and cloud storage`)
         }
-        await db.saveSession(cloudSession)
+        const cloudFiles = await loadCloudSessionFiles(cloudSession)
+        await db.saveSession(cloudSession, cloudFiles)
         stored = cloudSession
       }
 

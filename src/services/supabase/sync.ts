@@ -199,6 +199,44 @@ export const syncSession = (session: Session): Promise<void> => {
   return runQueuedSync(session.id)
 }
 
+/** 从 Supabase Storage 下载会话中的附件原件 */
+export const loadCloudSessionFiles = async (
+  session: Session,
+): Promise<Array<{ id: string; blob: Blob }>> => {
+  const files = new Map<string, string>()
+
+  for (const message of session.messages) {
+    if (message.role !== 'user') continue
+
+    for (const file of message.files) {
+      const storagePath = (
+        file as typeof file & { storagePath?: string | null }
+      ).storagePath
+
+      if (storagePath && !files.has(file.id)) {
+        files.set(file.id, storagePath)
+      }
+    }
+  }
+
+  return Promise.all(
+    [...files.entries()].map(async ([id, storagePath]) => {
+      const { data, error } = await supabase.storage
+        .from('chat-attachments')
+        .download(storagePath)
+
+      if (error) {
+        throw new Error(`图片下载失败：${storagePath}：${error.message}`)
+      }
+
+      if (!data) {
+        throw new Error(`图片下载为空：${storagePath}`)
+      }
+
+      return { id, blob: data }
+    }),
+  )
+}
 
 /** 读取当前账号的云端会话列表。 */
 export const loadCloudSessionSummaries = async (): Promise<SessionSummary[]> => {
