@@ -37,9 +37,10 @@ import { ApiKeyConfirm, ApiKeyField, useApiKeyEditor } from './ApiKeyField.js'
 import { closeSettings, useSettingsDialog, type SettingsSection } from './settingsDialogState.js'
 import styles from './Settings.module.css'
 
-/** 云端账户：邮箱验证码登录 */
+/** 云端账户：邮箱密码登录 */
 const CloudAccountSetting = () => {
   const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
   const [message, setMessage] = useState('')
   const [currentEmail, setCurrentEmail] = useState<string | null>(null)
@@ -76,11 +77,13 @@ const CloudAccountSetting = () => {
       unsubscribe?.()
     }
   }, [])
-  const sendLoginLink = async () => {
+
+  /** 使用邮箱和密码登录 */
+  const handleSignIn = async () => {
     const value = email.trim()
 
-    if (!value) {
-      setMessage('请输入邮箱地址')
+    if (!value || !password) {
+      setMessage('请输入邮箱和密码')
       return
     }
 
@@ -88,15 +91,46 @@ const CloudAccountSetting = () => {
     setMessage('')
 
     try {
-      const { signInWithEmail } = await import('../../services/supabase/auth.js')
-      await signInWithEmail(value)
-      setMessage('登录链接已发送，请检查邮箱')
+      const { signInWithPassword } = await import('../../services/supabase/auth.js')
+      await signInWithPassword(value, password)
+      setCurrentEmail(value)
+      setPassword('')
+      setMessage('登录成功')
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : '发送失败，请重试')
+      setMessage(error instanceof Error ? error.message : '登录失败，请检查邮箱和密码')
     } finally {
       setLoading(false)
     }
   }
+
+  /** 在当前已登录账户中设置密码 */
+  const handleSetPassword = async () => {
+    if (!password) {
+      setMessage('请输入要设置的密码')
+      return
+    }
+
+    if (password.length < 6) {
+      setMessage('密码至少需要 6 个字符')
+      return
+    }
+
+    setLoading(true)
+    setMessage('')
+
+    try {
+      const { setAccountPassword } = await import('../../services/supabase/auth.js')
+      await setAccountPassword(password)
+      setPassword('')
+      setMessage('密码设置成功，现在可以在主屏幕 App 中使用邮箱和密码登录')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '密码设置失败，请重试')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  /** 退出登录 */
   const handleSignOut = async () => {
     setLoading(true)
     setMessage('')
@@ -104,6 +138,8 @@ const CloudAccountSetting = () => {
     try {
       const { signOut } = await import('../../services/supabase/auth.js')
       await signOut()
+      setCurrentEmail(null)
+      setPassword('')
       setMessage('已退出登录')
     } catch (error) {
       setMessage(error instanceof Error ? error.message : '退出失败，请重试')
@@ -111,6 +147,7 @@ const CloudAccountSetting = () => {
       setLoading(false)
     }
   }
+
   return (
     <div className={styles.cell}>
       <div className={styles.label}>云端账户</div>
@@ -118,42 +155,79 @@ const CloudAccountSetting = () => {
       {checking ? (
         <div className={styles.description}>正在检查登录状态…</div>
       ) : currentEmail ? (
-        <div className={styles.apiKeyInput}>
-          <span>{currentEmail}</span>
-          <span className={styles.divider} />
-          <button
-            type="button"
-            className={styles.confirm}
-            disabled={loading}
-            onClick={() => void handleSignOut()}
-          >
-            {loading ? '处理中…' : '退出登录'}
-          </button>
-        </div>
+        <>
+          <div className={styles.apiKeyInput}>
+            <span>{currentEmail}</span>
+            <span className={styles.divider} />
+            <button
+              type="button"
+              className={styles.confirm}
+              disabled={loading}
+              onClick={() => void handleSignOut()}
+            >
+              {loading ? '处理中…' : '退出登录'}
+            </button>
+          </div>
+
+          <div className={styles.apiKeyInput}>
+            <input
+              type="password"
+              placeholder="设置新密码（至少 6 个字符）"
+              autoComplete="new-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              disabled={loading}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') void handleSetPassword()
+              }}
+            />
+            <span className={styles.divider} />
+            <button
+              type="button"
+              className={styles.confirm}
+              disabled={loading}
+              onClick={() => void handleSetPassword()}
+            >
+              {loading ? '处理中…' : '设置密码'}
+            </button>
+          </div>
+        </>
       ) : (
-        <div className={styles.apiKeyInput}>
-          <input
-            type="email"
-            placeholder="输入邮箱地址"
-            autoComplete="email"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                void sendLoginLink()
-              }
-            }}
-          />
-          <span className={styles.divider} />
-          <button
-            type="button"
-            className={styles.confirm}
-            disabled={loading}
-            onClick={() => void sendLoginLink()}
-          >
-            {loading ? '发送中…' : '发送登录链接'}
-          </button>
-        </div>
+        <>
+          <div className={styles.apiKeyInput}>
+            <input
+              type="email"
+              placeholder="输入邮箱地址"
+              autoComplete="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              disabled={loading}
+            />
+          </div>
+
+          <div className={styles.apiKeyInput}>
+            <input
+              type="password"
+              placeholder="输入账户密码"
+              autoComplete="current-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              disabled={loading}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') void handleSignIn()
+              }}
+            />
+            <span className={styles.divider} />
+            <button
+              type="button"
+              className={styles.confirm}
+              disabled={loading}
+              onClick={() => void handleSignIn()}
+            >
+              {loading ? '登录中…' : '登录'}
+            </button>
+          </div>
+        </>
       )}
 
       {message ? <div className={styles.description}>{message}</div> : null}
