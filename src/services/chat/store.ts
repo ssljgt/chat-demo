@@ -1160,7 +1160,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           prepared.question,
           prepared.prefix,
           initial.thinking ?? false,
-          latestReminder
+          latestReminder,
+          contextSummary ?? undefined
         )
         
 
@@ -1169,12 +1170,7 @@ const events = streamMessage(
   {
     model: initial.model ?? MODEL,
 
-    system: contextSummary
-          ? `${SYSTEM_PROMPT}
-
-[较早历史摘要，仅作背景参考]
-${contextSummary}`
-          : SYSTEM_PROMPT,
+    system: SYSTEM_PROMPT,
 
     messages,
     thinking: { type: initial.thinking ? 'enabled' : 'disabled' },

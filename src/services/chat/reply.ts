@@ -295,7 +295,8 @@ export const toRequestMessages = (
   question: UserMessage,
   prefix?: AssistantMessage,
   thinking = prefix?.thinking ?? false,
-  latestReminder?: string
+  latestReminder?: string,
+  summaryText?: string
 ): MessageParam[] => {
   const messages: MessageParam[] = []
 
@@ -309,6 +310,13 @@ export const toRequestMessages = (
       toUserParam(user, reply.latestReminder),
       toAssistantParam(reply)
     )
+  }
+
+  if (summaryText?.trim()) {
+    messages.push({
+      role: 'user',
+      content: `[较早历史摘要，仅作背景参考]\n${summaryText}`,
+    })
   }
 
   messages.push(toUserParam(question, latestReminder))
