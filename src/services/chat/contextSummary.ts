@@ -9,6 +9,8 @@ import {
   getContextRounds,
   isSummaryHistorySupported,
   pathKey,
+  splitSummaryHistory,
+  shouldGenerateSummary,
 } from './contextLogic.js'
 import type { Message } from './types.js'
 
@@ -52,15 +54,10 @@ export async function prepareConversationContext(args: {
 
   if (history.length <= RECENT_MESSAGE_LIMIT || !apiKey) return null
 
-  let cutoff = history.length - RECENT_MESSAGE_LIMIT
+  const split = splitSummaryHistory(history, RECENT_MESSAGE_LIMIT)
+  if (!split) return null
 
-  // 不在 user/assistant 一轮的中间切断历史
-  if (history[cutoff - 1]?.role === 'user') cutoff--
-
-  if (cutoff <= 0) return null
-
-  const older = history.slice(0, cutoff)
-  const recent = history.slice(cutoff)
+  const { older, recent } = split
 
   // 与原请求共用轮次判定；不支持的旧历史不进行压缩。
   if (!isSummaryHistorySupported(older)) return null
@@ -88,14 +85,18 @@ export async function prepareConversationContext(args: {
     const validExisting = coveredEnd > 0 && !!existing?.summary_text
     const pending = older.slice(coveredEnd)
 
-    if (validExisting && pending.length < SUMMARY_UPDATE_THRESHOLD) {
-      return {
-        summaryText: existing!.summary_text,
-        history: [...pending, ...recent],
+    if (!shouldGenerateSummary(
+      older.length,
+      pending.length,
+      validExisting,
+      SUMMARY_UPDATE_THRESHOLD,
+    )) {
+      if (validExisting) {
+        return {
+          summaryText: existing!.summary_text,
+          history: [...pending, ...recent],
+        }
       }
-    }
-
-    if (!validExisting && older.length < SUMMARY_UPDATE_THRESHOLD) {
       return null
     }
 

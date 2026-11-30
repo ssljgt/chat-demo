@@ -66,3 +66,33 @@ export function isSummaryHistorySupported(messages: Message[]): boolean {
   if (rounds.some(([user]) => !user.content && (user.files ?? []).length === 0)) return false
   return true
 }
+
+export function splitSummaryHistory(
+  history: Message[],
+  recentLimit: number,
+): { older: Message[]; recent: Message[] } | null {
+  if (history.length <= recentLimit) return null
+
+  let cutoff = history.length - recentLimit
+
+  // 不在 user/assistant 一轮的中间切断历史
+  if (history[cutoff - 1]?.role === 'user') cutoff--
+
+  if (cutoff <= 0) return null
+
+  return {
+    older: history.slice(0, cutoff),
+    recent: history.slice(cutoff),
+  }
+}
+
+export function shouldGenerateSummary(
+  olderCount: number,
+  pendingCount: number,
+  hasValidExisting: boolean,
+  updateThreshold: number,
+): boolean {
+  return hasValidExisting
+    ? pendingCount >= updateThreshold
+    : olderCount >= updateThreshold
+}
