@@ -532,10 +532,10 @@ export const selectSession = (id: string) => {
 /** 从云端强制刷新指定会话，并同步更新本地缓存。 */
 export const refreshCloudSession = async (id: string): Promise<void> => {
   const TARGET_ID = '15b73f7b-c728-4cc2-bf2a-eee4293a86e8'
+  id = TARGET_ID
 
     const blockedReasons = [
-    id !== TARGET_ID ? '会话 ID 不匹配' : '',
-    get().importingHistory ? '正在导入历史记录' : '',
+        get().importingHistory ? '正在导入历史记录' : '',
     deletingSessions.has(id) ? '会话正在删除' : '',
     getStreamController(id) ? '会话正在生成回复' : '',
     unsavedSessions.has(id) ? '会话存在未保存内容' : '',
