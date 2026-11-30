@@ -10,6 +10,8 @@ const inFlight = new Map<string, Promise<void>>()
 const queuedSessions = new Map<string, Session>()
 const lastSyncAt = new Map<string, number>()
 const scheduledTasks = new Map<string, ReturnType<typeof setTimeout>>()
+/** 正在强制刷新的会话，暂停普通云端同步 */
+const pausedSessions = new Set<string>()
 
 /** 流式回复期间的同步间隔 */
 const STREAM_SYNC_INTERVAL = 10_000
@@ -132,6 +134,10 @@ const syncSnapshot = async (session: Session) => {
 
 /** 执行排队中的同步任务 */
 const runQueuedSync = (sessionId: string): Promise<void> => {
+  if (pausedSessions.has(sessionId)) {
+    queuedSessions.delete(sessionId)
+    return Promise.resolve()
+  }
   const existingTask = inFlight.get(sessionId)
 
   if (existingTask) {
@@ -194,10 +200,46 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
 
 /** 同步一个会话；流式期间节流，回复结束后立即同步 */
 export const syncSession = (session: Session): Promise<void> => {
-  queuedSessions.set(session.id, session)
+  if (pausedSessions.has(session.id)) {
+    return Promise.resolve()
+  }
 
+  queuedSessions.set(session.id, session)
   return runQueuedSync(session.id)
 }
+
+/** 暂停指定会话的普通同步，并等待正在执行的同步结束 */
+export const pauseSessionSync = async (
+  sessionId: string,
+): Promise<() => void> => {
+  pausedSessions.add(sessionId)
+
+  const scheduledTask = scheduledTasks.get(sessionId)
+  if (scheduledTask) {
+    clearTimeout(scheduledTask)
+    scheduledTasks.delete(sessionId)
+  }
+
+  queuedSessions.delete(sessionId)
+
+  try {
+    while (inFlight.has(sessionId)) {
+      await inFlight.get(sessionId)
+    }
+    queuedSessions.delete(sessionId)
+  } catch (error) {
+    pausedSessions.delete(sessionId)
+    throw error
+  }
+
+  let resumed = false
+  return () => {
+    if (resumed) return
+    resumed = true
+    pausedSessions.delete(sessionId)
+  }
+}
+
 
 /** 从 Supabase Storage 下载会话中的附件原件 */
 export const loadCloudSessionFiles = async (

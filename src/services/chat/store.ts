@@ -32,6 +32,7 @@ import {
   type UserMessage,
 } from './types.js'
 import {
+  pauseSessionSync,
   syncSession,
   loadCloudSessionSummaries,
   loadCloudSession,
@@ -544,6 +545,9 @@ export const refreshCloudSession = async (id: string): Promise<void> => {
     throw new Error(blockedReasons.join('；'))
   }
 
+  const resumeSync = await pauseSessionSync(id)
+  try {
+
   // 等待该会话已有的读取任务结束，避免并发覆盖。
   const pending = sessionLoads.get(id)
   if (pending) {
@@ -604,6 +608,9 @@ export const refreshCloudSession = async (id: string): Promise<void> => {
   })()
 
   await load.promise
+  } finally {
+    resumeSync()
+  }
 }
 
 export const renameSession = (id: string, title: string) => {
