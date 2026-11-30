@@ -14,9 +14,9 @@ import {
 } from './contextLogic.js'
 import type { Message } from './types.js'
 
-const RECENT_MESSAGE_LIMIT = 1500
+const RECENT_MESSAGE_LIMIT = 5
 const SUMMARY_BATCH_ROUNDS = 40
-const SUMMARY_UPDATE_THRESHOLD = 100
+const SUMMARY_UPDATE_THRESHOLD = 2
 
 type ExistingSummary = {
   summary_text: string
