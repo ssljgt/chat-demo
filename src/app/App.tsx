@@ -78,9 +78,48 @@ const ChatApp = () => {
   useEffect(closeMobileSider, [activeId, isMobile])
 
   useEffect(() => {
-    void initChat()
+    let active = true
+    let initialized = false
+
+    const refreshCloud = () => {
+      if (
+        !active ||
+        !initialized ||
+        document.visibilityState !== 'visible'
+      ) return
+
+      void import('../services/chat/store.js')
+        .then(({ refreshActiveCloudSession }) => {
+          if (!active) return
+          return refreshActiveCloudSession()
+        })
+        .catch((error) => {
+          console.error('Refresh active cloud session failed:', error)
+        })
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshCloud()
+      }
+    }
+
+    void initChat().then(() => {
+      initialized = true
+      refreshCloud()
+    })
+
+    window.addEventListener('focus', refreshCloud)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+
     // 首次打开先在设置里输入 API Key
     ensureApiKey()
+
+    return () => {
+      active = false
+      window.removeEventListener('focus', refreshCloud)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
   }, [])
 
   return (

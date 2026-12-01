@@ -357,7 +357,7 @@ export const initChat = (): Promise<void> => {
   return initTask
 }
 
-/** 登录成功后重新合并本地与云端会话列表 */
+/** 登录成功后重新合并本地与云端会话列表，并刷新当前会话内容。 */
 export const refreshCloudSessions = async (): Promise<void> => {
   const epoch = historyEpoch
 
@@ -369,7 +369,6 @@ export const refreshCloudSessions = async (): Promise<void> => {
 
     const merged = new Map(localSummaries.map((item) => [item.id, item]))
 
-    // 保留本地会话，只补入云端独有的会话。
     for (const item of cloudSummaries) {
       if (!merged.has(item.id)) {
         merged.set(item.id, item)
@@ -377,6 +376,11 @@ export const refreshCloudSessions = async (): Promise<void> => {
     }
 
     set({ sessions: sortSessions([...merged.values()]) })
+
+    const activeId = get().activeId
+    if (activeId) {
+      await refreshCloudSession(activeId)
+    }
   } catch (error) {
     console.error('Cloud session refresh failed:', error)
   }
@@ -532,9 +536,6 @@ export const selectSession = (id: string) => {
 
 /** 从云端强制刷新指定会话，并同步更新本地缓存。 */
 export const refreshCloudSession = async (id: string): Promise<void> => {
-  const TARGET_ID = '15b73f7b-c728-4cc2-bf2a-eee4293a86e8'
-  id = TARGET_ID
-
     const blockedReasons = [
         get().importingHistory ? '正在导入历史记录' : '',
     deletingSessions.has(id) ? '会话正在删除' : '',
@@ -612,6 +613,27 @@ export const refreshCloudSession = async (id: string): Promise<void> => {
   } finally {
     resumeSync()
   }
+}
+
+let activeCloudRefresh: Promise<void> | undefined
+
+/** 刷新当前打开的会话。 */
+export const refreshActiveCloudSession = async (): Promise<void> => {
+  if (activeCloudRefresh) {
+    return activeCloudRefresh
+  }
+
+  const id = get().activeId
+  if (!id) return
+
+  const task = refreshCloudSession(id).finally(() => {
+    if (activeCloudRefresh === task) {
+      activeCloudRefresh = undefined
+    }
+  })
+
+  activeCloudRefresh = task
+  return task
 }
 
 export const renameSession = (id: string, title: string) => {
