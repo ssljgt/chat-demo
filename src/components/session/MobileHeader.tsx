@@ -1,7 +1,7 @@
 import { IconMenuOutline20, IconNewChatOutline20, IconRefreshOutline16 } from '../base/icons.js'
 import { useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
-import { newChat, refreshActiveCloudSession } from '../../services/chat/store.js'
+import { newChat, refreshCloudSessions } from '../../services/chat/store.js'
 import { showToast } from '../base/toastState.js'
 import { IconButton } from '../base/IconButton.js'
 import { openMobileSider } from '../sider/mobileSiderState.js'
@@ -17,7 +17,7 @@ export const MobileHeader = ({ title }: { title?: string }) => {
 
     setRefreshing(true)
     try {
-      await refreshActiveCloudSession()
+      await refreshCloudSessions()
       showToast('会话已同步')
     } catch (error) {
       showToast(
@@ -40,25 +40,25 @@ export const MobileHeader = ({ title }: { title?: string }) => {
         onClick={openMobileSider}
       />
       {title === undefined ? null : (
-        <>
-          <div className={styles.title}>{title}</div>
-          <IconButton
-            size="xl"
-            tone="primary"
-            icon={<IconRefreshOutline16 />}
-            tooltip="同步会话"
-            disabled={refreshing}
-            className={refreshing ? styles.refreshing : undefined}
-            onClick={() => void handleRefresh()}
-          />
-          <IconButton
-            size="xl"
-            tone="primary"
-            icon={<IconNewChatOutline20 />}
-            aria-label={t('newChat')}
-            onClick={newChat}
-          />
-        </>
+        <div className={styles.title}>{title}</div>
+      )}
+      <IconButton
+        size="xl"
+        tone="primary"
+        icon={<IconRefreshOutline16 />}
+        tooltip="同步会话"
+        disabled={refreshing}
+        className={`${styles.syncButton} ${refreshing ? styles.refreshing : ''}`}
+        onClick={() => void handleRefresh()}
+      />
+      {title === undefined ? null : (
+        <IconButton
+          size="xl"
+          tone="primary"
+          icon={<IconNewChatOutline20 />}
+          aria-label={t('newChat')}
+          onClick={newChat}
+        />
       )}
     </div>
   )
