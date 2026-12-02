@@ -10,6 +10,8 @@ const inFlight = new Map<string, Promise<void>>()
 const queuedSessions = new Map<string, Session>()
 const lastSyncAt = new Map<string, number>()
 const scheduledTasks = new Map<string, ReturnType<typeof setTimeout>>()
+const retryTasks = new Map<string, ReturnType<typeof setTimeout>>()
+const retryAttempts = new Map<string, number>()
 /** 正在强制刷新的会话，暂停普通云端同步 */
 const pausedSessions = new Set<string>()
 
@@ -137,10 +139,20 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
   if (pausedSessions.has(sessionId)) {
     return Promise.resolve()
   }
+
+  const retryTask = retryTasks.get(sessionId)
+  if (retryTask) {
+    clearTimeout(retryTask)
+    retryTasks.delete(sessionId)
+  }
+
   const existingTask = inFlight.get(sessionId)
 
   if (existingTask) {
-    return existingTask.then(() => runQueuedSync(sessionId))
+    // 前一个任务失败不能阻断后续队列；失败快照仍保留在 queuedSessions。
+    return existingTask
+      .catch(() => undefined)
+      .then(() => runQueuedSync(sessionId))
   }
 
   const session = queuedSessions.get(sessionId)
@@ -184,22 +196,48 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
     .then(() => {
       lastSyncAt.set(sessionId, Date.now())
       succeeded = true
+      retryAttempts.delete(sessionId)
+      const retryTask = retryTasks.get(sessionId)
+      if (retryTask) {
+        clearTimeout(retryTask)
+        retryTasks.delete(sessionId)
+      }
     })
     .catch((error: unknown) => {
       // 上传失败时保留最新快照，等待下一次明确的重试。
       if (!queuedSessions.has(sessionId)) {
         queuedSessions.set(sessionId, session)
       }
+
+      // 失败后自动重试，间隔逐步增加，最长 60 秒。
+      if (!retryTasks.has(sessionId) && !pausedSessions.has(sessionId)) {
+        const attempt = (retryAttempts.get(sessionId) ?? 0) + 1
+        retryAttempts.set(sessionId, attempt)
+        const delay = Math.min(5000 * (2 ** (attempt - 1)), 60000)
+
+        const timer = setTimeout(() => {
+          retryTasks.delete(sessionId)
+          void runQueuedSync(sessionId).catch((retryError: unknown) => {
+            console.error('Cloud sync retry failed:', retryError)
+          })
+        }, delay)
+
+        retryTasks.set(sessionId, timer)
+      }
+
       throw error
     })
     .finally(() => {
       inFlight.delete(sessionId)
 
       // 只有本次上传成功，才自动继续处理后续排队快照。
-      if (succeeded && queuedSessions.has(sessionId)) {
-        void runQueuedSync(sessionId).catch((error: unknown) => {
-          console.error('Cloud sync failed:', error)
-        })
+      if (queuedSessions.has(sessionId) && !pausedSessions.has(sessionId)) {
+        // 成功或失败后都允许继续处理队列；失败快照由 catch 保留。
+        if (succeeded) {
+          void runQueuedSync(sessionId).catch((error: unknown) => {
+            console.error('Cloud sync failed:', error)
+          })
+        }
       }
     })
 
