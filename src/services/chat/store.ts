@@ -38,6 +38,7 @@ import {
   loadCloudSessionSummaries,
   loadCloudSession,
   loadCloudSessionFiles,
+  hasPendingSessionSync,
 } from '../supabase/sync.js'
 
 /** deepseek-flash 同时支持深度思考与图片输入 */
@@ -541,6 +542,7 @@ export const refreshCloudSession = async (id: string): Promise<void> => {
     deletingSessions.has(id) ? '会话正在删除' : '',
     getStreamController(id) ? '会话正在生成回复' : '',
     unsavedSessions.has(id) ? '会话存在未保存内容' : '',
+    hasPendingSessionSync(id) ? '云端同步尚未完成' : '',
   ].filter(Boolean)
 
   if (blockedReasons.length > 0) {
@@ -549,6 +551,11 @@ export const refreshCloudSession = async (id: string): Promise<void> => {
 
   const resumeSync = await pauseSessionSync(id)
   try {
+
+  // 暂停期间可能仍有待上传快照，存在时绝不使用旧云端数据覆盖本地。
+  if (hasPendingSessionSync(id) || unsavedSessions.has(id)) {
+    throw new Error('会话存在尚未完成的本地或云端同步，已跳过刷新')
+  }
 
   // 等待该会话已有的读取任务结束，避免并发覆盖。
   const pending = sessionLoads.get(id)
@@ -574,10 +581,20 @@ export const refreshCloudSession = async (id: string): Promise<void> => {
         return
       }
 
+      // 下载期间如果出现本地修改或待同步快照，放弃旧云端快照。
+      if (unsavedSessions.has(id) || hasPendingSessionSync(id)) {
+        return
+      }
+
       // 更新本地会话及附件，不删除其他会话。
       await db.saveSession(cloudSession, cloudFiles)
 
-      if (epoch !== historyEpoch || get().importingHistory) {
+      if (
+        epoch !== historyEpoch ||
+        get().importingHistory ||
+        unsavedSessions.has(id) ||
+        hasPendingSessionSync(id)
+      ) {
         return
       }
 

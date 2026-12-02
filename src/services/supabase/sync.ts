@@ -135,7 +135,6 @@ const syncSnapshot = async (session: Session) => {
 /** 执行排队中的同步任务 */
 const runQueuedSync = (sessionId: string): Promise<void> => {
   if (pausedSessions.has(sessionId)) {
-    queuedSessions.delete(sessionId)
     return Promise.resolve()
   }
   const existingTask = inFlight.get(sessionId)
@@ -179,14 +178,25 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
 
   queuedSessions.delete(sessionId)
 
+  let succeeded = false
+
   const task = syncSnapshot(session)
     .then(() => {
       lastSyncAt.set(sessionId, Date.now())
+      succeeded = true
+    })
+    .catch((error: unknown) => {
+      // 上传失败时保留最新快照，等待下一次明确的重试。
+      if (!queuedSessions.has(sessionId)) {
+        queuedSessions.set(sessionId, session)
+      }
+      throw error
     })
     .finally(() => {
       inFlight.delete(sessionId)
 
-      if (queuedSessions.has(sessionId)) {
+      // 只有本次上传成功，才自动继续处理后续排队快照。
+      if (succeeded && queuedSessions.has(sessionId)) {
         void runQueuedSync(sessionId).catch((error: unknown) => {
           console.error('Cloud sync failed:', error)
         })
@@ -200,15 +210,23 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
 
 /** 同步一个会话；流式期间节流，回复结束后立即同步 */
 export const syncSession = (session: Session): Promise<void> => {
+  // 即使正在暂停，也要保留最新快照，不能丢弃本地修改。
+  queuedSessions.set(session.id, session)
+
   if (pausedSessions.has(session.id)) {
     return Promise.resolve()
   }
 
-  queuedSessions.set(session.id, session)
   return runQueuedSync(session.id)
 }
 
-/** 暂停指定会话的普通同步，并等待正在执行的同步结束 */
+/** 是否存在尚未完成的云端同步。 */
+export const hasPendingSessionSync = (sessionId: string): boolean =>
+  inFlight.has(sessionId) ||
+  queuedSessions.has(sessionId) ||
+  scheduledTasks.has(sessionId)
+
+/** 暂停指定会话的普通同步，并等待正在执行的同步结束。 */
 export const pauseSessionSync = async (
   sessionId: string,
 ): Promise<() => void> => {
@@ -220,13 +238,12 @@ export const pauseSessionSync = async (
     scheduledTasks.delete(sessionId)
   }
 
-  queuedSessions.delete(sessionId)
+  // 不清除 queuedSessions：其中可能保存着尚未上传的最新消息。
 
   try {
     while (inFlight.has(sessionId)) {
       await inFlight.get(sessionId)
     }
-    queuedSessions.delete(sessionId)
   } catch (error) {
     pausedSessions.delete(sessionId)
     throw error
@@ -237,6 +254,13 @@ export const pauseSessionSync = async (
     if (resumed) return
     resumed = true
     pausedSessions.delete(sessionId)
+
+    // 恢复后继续上传暂停期间保留的最新快照。
+    if (queuedSessions.has(sessionId)) {
+      void runQueuedSync(sessionId).catch((error: unknown) => {
+        console.error('Cloud sync failed:', error)
+      })
+    }
   }
 }
 
