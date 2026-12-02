@@ -530,7 +530,16 @@ export const selectSession = (id: string) => {
   if (!get().importingHistory && get().sessions.some((session) => session.id === id)) {
     touchSession(id)
     set({ activeId: id })
-    void ensureSessionLoaded(id)
+
+    // 先加载本地缓存，再从云端刷新，避免电脑端一直显示旧消息。
+    void ensureSessionLoaded(id).then(() => {
+      if (get().activeId !== id) return
+
+      void refreshCloudSession(id).catch((error: unknown) => {
+        console.error('Cloud session refresh failed:', error)
+      })
+    })
+
     trimSessionCache()
   }
 }
