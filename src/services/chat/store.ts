@@ -213,7 +213,9 @@ const persist = (sessionId: string) => {
           pendingFiles.delete(sessionId)
         }
 
-        if (getSession(sessionId) === session) {
+        const latestSession = getSession(sessionId)
+
+        if (latestSession === session) {
           unsavedSessions.delete(sessionId)
 
           set((state) => ({
@@ -223,8 +225,10 @@ const persist = (sessionId: string) => {
           }))
 
           trimSessionCache()
+        }
 
-          void syncSession(session).catch((error: unknown) => {
+        if (latestSession) {
+          void syncSession(latestSession).catch((error: unknown) => {
             console.error('Cloud sync failed:', error)
           })
         }
