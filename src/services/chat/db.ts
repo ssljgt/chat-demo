@@ -2,7 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 11
+const DB_VERSION = 12
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
 export type StoredFile = {
@@ -12,6 +12,12 @@ export type StoredFile = {
 
 /** 文件引用留在摘要中，删除会话时通过索引判断原件是否仍被引用。 */
 type StoredSessionSummary = SessionSummary & { fileIds: string[] }
+
+export type StoredDraft = {
+  id: string
+  text: string
+  attachments: { id: string; file: File; isImage: boolean }[]
+}
 
 interface ChatDB extends DBSchema {
   /** 当前使用的会话，界面读写都在这里 */
@@ -29,6 +35,8 @@ interface ChatDB extends DBSchema {
    */
   sessionsStaging: { key: string; value: Session }
   filesStaging: { key: string; value: StoredFile }
+  /** 尚未发送的输入草稿，独立于会话记录保存 */
+  drafts: { key: string; value: StoredDraft }
 }
 
 let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
@@ -61,6 +69,9 @@ const getDB = () =>
         if (!db.objectStoreNames.contains(name)) {
           db.createObjectStore(name, { keyPath: 'id' })
         }
+      }
+      if (!db.objectStoreNames.contains('drafts')) {
+        db.createObjectStore('drafts', { keyPath: 'id' })
       }
       const summaries = db.objectStoreNames.contains('sessionSummaries')
         ? tx.objectStore('sessionSummaries')
@@ -248,4 +259,26 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
 export const reportStorageError = (action: string) => (error: unknown) => {
   // eslint-disable-next-line no-console
   console.error(`[storage] ${action} failed`, error)
+}
+
+
+const draftKey = (sessionId: string | null) =>
+  sessionId === null ? '__new_chat_draft__' : `session:${sessionId}`
+
+export const loadDrafts = async (): Promise<StoredDraft[]> =>
+  (await (await getDB()).getAll('drafts'))
+
+export const saveDraft = async (
+  sessionId: string | null,
+  draft: Omit<StoredDraft, 'id'>
+): Promise<void> => {
+  await (await getDB()).put('drafts', { ...draft, id: draftKey(sessionId) })
+}
+
+export const deleteDraft = async (sessionId: string | null): Promise<void> => {
+  await (await getDB()).delete('drafts', draftKey(sessionId))
+}
+
+export const clearDrafts = async (): Promise<void> => {
+  await (await getDB()).clear('drafts')
 }

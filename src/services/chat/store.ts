@@ -11,9 +11,10 @@ import * as db from './db.js'
 import {
   clearAllDrafts,
   clearDraft,
-  clearSentDraft,
+  clearSentDraftIfUnchanged,
   getDraft,
   prepareDraftMessage,
+  restoreDrafts,
 } from './drafts.js'
 import { createLatestReminder } from './latestReminder.js'
 import {
@@ -40,6 +41,8 @@ import {
   loadCloudSessionFiles,
   hasPendingSessionSync,
 } from '../supabase/sync.js'
+
+import { isSupabaseConfigured } from '../supabase/client.js'
 
 /** deepseek-flash 同时支持深度思考与图片输入 */
 const MODEL: ChatModel = 'deepseek-flash'
@@ -118,6 +121,17 @@ const sessionAccess = new Map<string, number>()
 const unsavedSessions = new Set<string>()
 /** 保存失败时保留原件，重试成功后才释放。 */
 const pendingFiles = new Map<string, db.StoredFile[]>()
+const sessionSaveTasks = new Map<string, Promise<void>>()
+const sessionSaveRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const sessionSaveRetryAttempts = new Map<string, number>()
+const sessionSaveRequestedVersions = new Map<string, number>()
+const sessionSaveCallbacks = new Map<
+  string,
+  Array<{ version: number; callback: () => void }>
+>()
+const SESSION_SAVE_RETRY_BASE_DELAY = 5000
+const SESSION_SAVE_RETRY_MAX_DELAY = 60000
+
 const deletingSessions = new Set<string>()
 const deletionTasks = new Set<Promise<boolean>>()
 const streamFlushes = new Map<string, () => void>()
@@ -189,34 +203,123 @@ const updateReply = (sessionId: string, reply: AssistantMessage) =>
   }))
 
 
-const persist = (sessionId: string) => {
-  const session = getSession(sessionId)
+const clearSessionSaveRetry = (sessionId: string) => {
+  const timer = sessionSaveRetryTimers.get(sessionId)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    sessionSaveRetryTimers.delete(sessionId)
+  }
+}
 
-  if (session) {
-    unsavedSessions.add(sessionId)
+const clearAllSessionSaveRetries = () => {
+  for (const id of sessionSaveRetryTimers.keys()) {
+    clearSessionSaveRetry(id)
+  }
+}
 
-    if (deletingSessions.has(sessionId)) {
-      return
-    }
+const scheduleSessionSaveRetry = (sessionId: string, epoch: number) => {
+  if (
+    epoch !== historyEpoch ||
+    get().importingHistory ||
+    deletingSessions.has(sessionId) ||
+    sessionSaveRetryTimers.has(sessionId)
+  ) return
 
-    const epoch = historyEpoch
-    const files = pendingFiles.get(sessionId)
+  const attempt = sessionSaveRetryAttempts.get(sessionId) ?? 0
+  const delay = Math.min(
+    SESSION_SAVE_RETRY_BASE_DELAY * 2 ** attempt,
+    SESSION_SAVE_RETRY_MAX_DELAY
+  )
+  sessionSaveRetryAttempts.set(sessionId, attempt + 1)
 
-    void db
-      .saveSession(session, files)
-      .then(() => {
-        if (epoch !== historyEpoch || !getSession(sessionId)) {
+  const timer = setTimeout(() => {
+    sessionSaveRetryTimers.delete(sessionId)
+    if (
+      epoch !== historyEpoch ||
+      get().importingHistory ||
+      deletingSessions.has(sessionId) ||
+      !getSession(sessionId)
+    ) return
+    startSessionSave(sessionId)
+  }, delay)
+
+  sessionSaveRetryTimers.set(sessionId, timer)
+}
+
+const startSessionSave = (sessionId: string) => {
+  if (
+    sessionSaveTasks.has(sessionId) ||
+    deletingSessions.has(sessionId) ||
+    get().importingHistory ||
+    !getSession(sessionId)
+  ) return
+
+  clearSessionSaveRetry(sessionId)
+  const epoch = historyEpoch
+
+  let task!: Promise<void>
+  task = (async () => {
+    try {
+      while (
+        epoch === historyEpoch &&
+        !get().importingHistory &&
+        !deletingSessions.has(sessionId)
+      ) {
+        const snapshot = getSession(sessionId)
+        if (!snapshot) return
+
+        const version = sessionSaveRequestedVersions.get(sessionId) ?? 0
+        const files = pendingFiles.get(sessionId)
+
+        try {
+          await db.saveSession(snapshot, files)
+        } catch (error) {
+          db.reportStorageError('save session')(error)
+
+          if (epoch === historyEpoch && getSession(sessionId)) {
+            set((state) => ({
+              sessionSaveErrors: { ...state.sessionSaveErrors, [sessionId]: true },
+            }))
+            scheduleSessionSaveRetry(sessionId, epoch)
+          }
           return
         }
+
+        if (
+          epoch !== historyEpoch ||
+          get().importingHistory ||
+          deletingSessions.has(sessionId) ||
+          !getSession(sessionId)
+        ) return
 
         if (pendingFiles.get(sessionId) === files) {
           pendingFiles.delete(sessionId)
         }
 
-        const latestSession = getSession(sessionId)
+        const callbacks = sessionSaveCallbacks.get(sessionId) ?? []
+        const completed = callbacks.filter((item) => item.version <= version)
+        const remaining = callbacks.filter((item) => item.version > version)
 
-        if (latestSession === session) {
+        if (remaining.length > 0) {
+          sessionSaveCallbacks.set(sessionId, remaining)
+        } else {
+          sessionSaveCallbacks.delete(sessionId)
+        }
+
+        for (const item of completed) {
+          try {
+            item.callback()
+          } catch (error) {
+            console.error('Post-save callback failed:', error)
+          }
+        }
+
+        const latestSession = getSession(sessionId)
+        const latestVersion = sessionSaveRequestedVersions.get(sessionId) ?? 0
+
+        if (latestSession === snapshot && latestVersion === version) {
           unsavedSessions.delete(sessionId)
+          sessionSaveRetryAttempts.delete(sessionId)
 
           set((state) => ({
             sessionSaveErrors: Object.fromEntries(
@@ -225,29 +328,46 @@ const persist = (sessionId: string) => {
           }))
 
           trimSessionCache()
-        }
 
-        if (latestSession) {
-          void syncSession(latestSession).catch((error: unknown) => {
+          void syncSession(snapshot).catch((error: unknown) => {
             console.error('Cloud sync failed:', error)
           })
+          return
         }
-      })
-      .catch((error: unknown) => {
-        db.reportStorageError('save session')(error)
+      }
+    } finally {
+      if (sessionSaveTasks.get(sessionId) === task) {
+        sessionSaveTasks.delete(sessionId)
+      }
+    }
+  })()
 
-        if (epoch === historyEpoch && getSession(sessionId)) {
-          set((state) => ({
-            sessionSaveErrors: { ...state.sessionSaveErrors, [sessionId]: true },
-          }))
-        }
-      })
+  sessionSaveTasks.set(sessionId, task)
+}
+
+const persist = (sessionId: string, onSaved?: () => void) => {
+  if (!getSession(sessionId)) return
+
+  unsavedSessions.add(sessionId)
+
+  if (deletingSessions.has(sessionId) || get().importingHistory) return
+
+  const version = (sessionSaveRequestedVersions.get(sessionId) ?? 0) + 1
+  sessionSaveRequestedVersions.set(sessionId, version)
+
+  if (onSaved) {
+    const callbacks = sessionSaveCallbacks.get(sessionId) ?? []
+    callbacks.push({ version, callback: onSaved })
+    sessionSaveCallbacks.set(sessionId, callbacks)
   }
+
+  clearSessionSaveRetry(sessionId)
+  startSessionSave(sessionId)
 }
 
 export const retrySaveSessions = () => {
   if (!get().importingHistory) {
-    unsavedSessions.forEach(persist)
+    Array.from(unsavedSessions).forEach((id) => persist(id))
   }
 }
 
@@ -326,6 +446,8 @@ export const initChat = (): Promise<void> => {
   set({ initError: false })
   initTask = (async () => {
     try {
+      // 草稿恢复失败不能阻断会话启动。
+      await restoreDrafts().catch(db.reportStorageError('restore input drafts'))
       const localSummaries = await db.loadSessionSummaries()
       let summaries = localSummaries
 
@@ -364,6 +486,7 @@ export const initChat = (): Promise<void> => {
 
 /** 登录成功后重新合并本地与云端会话列表，并刷新当前会话内容。 */
 export const refreshCloudSessions = async (): Promise<void> => {
+  if (!isSupabaseConfigured) return
   const epoch = historyEpoch
 
   try {
@@ -468,6 +591,17 @@ const waitForIdle = (sessionId?: string) =>
     })
   })
 
+const waitForSessionSaves = async (sessionId?: string) => {
+  while (true) {
+    const tasks = Array.from(sessionSaveTasks.entries())
+      .filter(([id]) => sessionId === undefined || id === sessionId)
+      .map(([, task]) => task)
+
+    if (tasks.length === 0) return
+    await Promise.all(tasks.map((task) => task.catch(() => {})))
+  }
+}
+
 /**
  * 替换历史对话：先写入暂存，成功后原子替换旧记录；写入为空即删除全部会话与附件。
  * 期间停止生成并禁止修改会话；失败时清除暂存，保留原有记录。
@@ -484,9 +618,11 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     // 已开始的单条删除先同步到内存，避免本次替换失败后列表残留已被删除的记录。
     await Promise.all(deletionTasks)
     historyEpoch += 1
+    clearAllSessionSaveRetries()
     initTask = undefined
     sessionLoads.clear()
     await waitForIdle()
+    await waitForSessionSaves()
     await db.clearStaging()
     let summaries: SessionSummary[]
     try {
@@ -499,7 +635,11 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     sessionAccess.clear()
     unsavedSessions.clear()
     pendingFiles.clear()
-    clearAllDrafts()
+    sessionSaveCallbacks.clear()
+    sessionSaveRequestedVersions.clear()
+    sessionSaveRetryAttempts.clear()
+    clearAllSessionSaveRetries()
+    await clearAllDrafts()
     set({
       ready: true,
       initError: false,
@@ -703,10 +843,11 @@ const removeSessionData = async (id: string): Promise<boolean> => {
   }
   const epoch = historyEpoch
   deletingSessions.add(id)
+  clearSessionSaveRetry(id)
   try {
     getStreamController(id)?.abort()
-    // 等本会话的流收尾，避免删除之后又被收尾保存写回来。
     await waitForIdle(id)
+    await waitForSessionSaves(id)
     if (epoch !== historyEpoch) {
       return false
     }
@@ -718,6 +859,10 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     sessionAccess.delete(id)
     unsavedSessions.delete(id)
     pendingFiles.delete(id)
+    sessionSaveCallbacks.delete(id)
+    sessionSaveRequestedVersions.delete(id)
+    sessionSaveRetryAttempts.delete(id)
+    clearSessionSaveRetry(id)
     clearDraft(id)
     set((state) => ({
       sessions: state.sessions.filter((session) => session.id !== id),
@@ -759,7 +904,8 @@ export const sendMessage = (targetSessionId: string | null) => {
   if (get().importingHistory || !get().ready) {
     return false
   }
-  const prepared = prepareDraftMessage(getDraft(targetSessionId), useUploads.getState().tasks)
+  const draftSnapshot = getDraft(targetSessionId)
+  const prepared = prepareDraftMessage(draftSnapshot, useUploads.getState().tasks)
   if (!prepared) {
     return false
   }
@@ -819,8 +965,9 @@ export const sendMessage = (targetSessionId: string | null) => {
       ...files.map(({ id, blob }) => ({ id, blob })),
     ])
   }
-  persist(sessionId)
-  clearSentDraft(targetSessionId)
+  persist(sessionId, () => {
+    clearSentDraftIfUnchanged(targetSessionId, draftSnapshot)
+  })
   void streamReply(sessionId, reply, { history, question })
   return true
 }

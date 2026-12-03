@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { TtsVoice } from './api/speech.js'
 import { normalizeLocation, type UserLocation } from './location.js'
+import { resumeDraftUploads } from './chat/drafts.js'
 
 export type Locale = 'zh-CN' | 'en-US'
 
@@ -122,6 +123,7 @@ export const setTtsVoice = (ttsVoice: TtsVoice) => {
 export const setApiKey = (apiKey: string | null) => {
   write(KEYS.apiKey, apiKey)
   useSettings.setState({ apiKey })
+  resumeDraftUploads(apiKey)
 }
 
 export const setThinking = (thinking: boolean) => {
