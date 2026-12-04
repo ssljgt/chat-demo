@@ -38,7 +38,6 @@ import {
   syncSession,
   loadCloudSessionSummaries,
   loadCloudSessionSnapshot,
-  loadCloudSessionDelta,
   loadCloudSessionFiles,
 } from '../supabase/sync.js'
 
@@ -808,10 +807,9 @@ export const refreshCloudSession = async (id: string): Promise<void> => {
 
     load.promise = (async () => {
       try {
-        const cursor = await db.getCloudSyncCursor(id)
-        const snapshot = cursor
-          ? await loadCloudSessionDelta(id, cursor)
-          : await loadCloudSessionSnapshot(id)
+        // 云端游标不能证明本地历史完整。
+        // 每次刷新都读取完整快照，再按消息 ID 合并，恢复缺失的历史消息。
+        const snapshot = await loadCloudSessionSnapshot(id)
 
         if (!snapshot) throw new Error('云端没有找到该会话')
 
