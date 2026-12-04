@@ -30,6 +30,10 @@ type MessageBranch = {
   parentId?: string | null
   /** 当前选中的下一条消息；切换版本时保留每条分支原有的选择。 */
   selectedChildId?: string
+  /** 用户主动选择普通子分支的时间；不依赖会话更新时间。 */
+  selectionUpdatedAt?: number
+  /** 用户主动选择根分支的时间；与普通子分支选择分开保存。 */
+  rootSelectionUpdatedAt?: number
 }
 
 export type UserMessage = MessageBranch & {

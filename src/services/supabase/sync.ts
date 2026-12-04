@@ -64,6 +64,8 @@ const getMessagePayload = (message: Message) => {
       blocks: null,
       metadata: {
         files: message.files,
+        selectionUpdatedAt: message.selectionUpdatedAt,
+        rootSelectionUpdatedAt: message.rootSelectionUpdatedAt,
       },
       parent_id: message.parentId ?? null,
       selected_child_id: message.selectedChildId ?? null,
@@ -90,6 +92,8 @@ const getMessagePayload = (message: Message) => {
       stopDetails: message.stopDetails,
       usage: message.usage,
       error: message.error,
+      selectionUpdatedAt: message.selectionUpdatedAt,
+      rootSelectionUpdatedAt: message.rootSelectionUpdatedAt,
     },
     parent_id: message.parentId ?? null,
     selected_child_id: message.selectedChildId ?? null,
@@ -423,6 +427,12 @@ const mapCloudMessage = (row: any): Message => {
       createdAt: Number(row.created_at),
       parentId: row.parent_id ?? null,
       selectedChildId: row.selected_child_id ?? undefined,
+      selectionUpdatedAt: Number.isFinite(metadata.selectionUpdatedAt)
+        ? Number(metadata.selectionUpdatedAt)
+        : undefined,
+      rootSelectionUpdatedAt: Number.isFinite(metadata.rootSelectionUpdatedAt)
+        ? Number(metadata.rootSelectionUpdatedAt)
+        : undefined,
     }
   }
 
@@ -443,6 +453,12 @@ const mapCloudMessage = (row: any): Message => {
     error: metadata.error,
     parentId: row.parent_id ?? null,
     selectedChildId: row.selected_child_id ?? undefined,
+    selectionUpdatedAt: Number.isFinite(metadata.selectionUpdatedAt)
+      ? Number(metadata.selectionUpdatedAt)
+      : undefined,
+    rootSelectionUpdatedAt: Number.isFinite(metadata.rootSelectionUpdatedAt)
+      ? Number(metadata.rootSelectionUpdatedAt)
+      : undefined,
   } as Message
 }
 

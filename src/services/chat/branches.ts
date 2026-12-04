@@ -1,36 +1,126 @@
 import type { Message, Session } from './types.js'
 
 /** 将线性消息列表规范化为单分支，保留消息 ID、内容及时间。 */
-export const normalizeSession = (session: Session): Session =>
-  session.rootMessageId !== undefined
-    ? session
-    : {
-        ...session,
-        rootMessageId: session.messages[0]?.id ?? null,
-        messages: session.messages.map((message, index, messages) => ({
-          ...message,
-          parentId: messages[index - 1]?.id ?? null,
-          selectedChildId: messages[index + 1]?.id,
-        })),
+const resolveBranchSelections = (session: Session): Session => {
+  const children = new Map<string | null, Message[]>()
+
+  for (const message of session.messages) {
+    const parentId = message.parentId ?? null
+    const siblings = children.get(parentId)
+    if (siblings) siblings.push(message)
+    else children.set(parentId, [message])
+  }
+
+  const byId = new Map(session.messages.map((message) => [message.id, message]))
+
+  const longestPath = (messageId: string, visited: Set<string>): number => {
+    if (visited.has(messageId)) return 0
+    const message = byId.get(messageId)
+    if (!message) return 0
+
+    const nextVisited = new Set(visited)
+    nextVisited.add(messageId)
+    const descendants = children.get(messageId) ?? []
+    let best = 0
+
+    for (const child of descendants) {
+      best = Math.max(best, longestPath(child.id, nextVisited))
+    }
+
+    return 1 + best
+  }
+
+  const messages = session.messages.map((message) => {
+    const descendants = children.get(message.id) ?? []
+    if (descendants.length === 0) return message
+
+    const selectedIsValid =
+      Number.isFinite(message.selectionUpdatedAt) &&
+      descendants.some((child) => child.id === message.selectedChildId)
+
+    if (selectedIsValid) return message
+
+    let bestChild = descendants[0]
+    let bestLength = longestPath(bestChild.id, new Set())
+
+    for (const child of descendants.slice(1)) {
+      const length = longestPath(child.id, new Set())
+      if (length > bestLength) {
+        bestChild = child
+        bestLength = length
       }
+    }
+
+    return {
+      ...message,
+      selectedChildId: bestChild.id,
+    }
+  })
+
+  const roots = children.get(null) ?? []
+  const explicitlySelectedRoots = roots
+    .filter((message) =>
+      Number.isFinite(message.rootSelectionUpdatedAt) &&
+      (message.rootSelectionUpdatedAt ?? 0) > 0
+    )
+    .sort((a, b) =>
+      (b.rootSelectionUpdatedAt ?? 0) - (a.rootSelectionUpdatedAt ?? 0)
+    )
+
+  let rootMessageId: string | null = null
+
+  if (explicitlySelectedRoots.length > 0) {
+    rootMessageId = explicitlySelectedRoots[0].id
+  } else if (roots.length > 0) {
+    let bestRoot = roots[0]
+    let bestLength = longestPath(bestRoot.id, new Set())
+
+    for (const root of roots.slice(1)) {
+      const length = longestPath(root.id, new Set())
+      if (length > bestLength) {
+        bestRoot = root
+        bestLength = length
+      }
+    }
+    rootMessageId = bestRoot.id
+  }
+
+  return { ...session, rootMessageId, messages }
+}
+
+/** 将线性消息列表规范化，并在没有有效用户选择记录时选择后续路径最长的分支。 */
+export const normalizeSession = (original: Session): Session => {
+  const session =
+    original.rootMessageId !== undefined
+      ? original
+      : {
+          ...original,
+          rootMessageId: original.messages[0]?.id ?? null,
+          messages: original.messages.map((message, index, messages) => ({
+            ...message,
+            parentId: messages[index - 1]?.id ?? null,
+            selectedChildId: messages[index + 1]?.id,
+          })),
+        }
+
+  return resolveBranchSelections(session)
+}
 
 /** 展示内容与请求上下文共用当前选中的分支路径。 */
-export const getVisibleMessages = (session: Session): Message[] => {
-  if (session.rootMessageId === undefined) {
-    return session.messages
-  }
+export const getVisibleMessages = (original: Session): Message[] => {
+  const session = normalizeSession(original)
   const byId = new Map(session.messages.map((message) => [message.id, message]))
   const path: Message[] = []
-  let id = session.rootMessageId
+  let id = session.rootMessageId ?? null
+
   while (id) {
     const message = byId.get(id)
-    if (!message) {
-      break
-    }
+    if (!message) break
     path.push(message)
     byId.delete(id)
     id = message.selectedChildId ?? null
   }
+
   return path
 }
 
@@ -89,12 +179,21 @@ export const appendBranch = (
     rootMessageId: parentId === null ? first.id : session.rootMessageId,
     messages: [
       ...session.messages.map((message) =>
-        message.id === parentId ? { ...message, selectedChildId: first.id } : message
+        message.id === parentId
+          ? {
+              ...message,
+              selectedChildId: first.id,
+              selectionUpdatedAt: Date.now(),
+            }
+          : message
       ),
       ...messages.map((message, index) => ({
         ...message,
         parentId: messages[index - 1]?.id ?? parentId,
         selectedChildId: messages[index + 1]?.id,
+        ...(parentId === null && index === 0
+          ? { rootSelectionUpdatedAt: Date.now() }
+          : {}),
       })),
     ],
   }
@@ -110,8 +209,18 @@ export const selectVersion = (original: Session, messageId: string): Session => 
   return {
     ...session,
     rootMessageId: message.parentId === null ? message.id : session.rootMessageId,
-    messages: session.messages.map((item) =>
-      item.id === message.parentId ? { ...item, selectedChildId: message.id } : item
-    ),
+    messages: session.messages.map((item) => {
+      if (message.parentId === null && item.id === message.id) {
+        return { ...item, rootSelectionUpdatedAt: Date.now() }
+      }
+      if (message.parentId !== null && item.id === message.parentId) {
+        return {
+          ...item,
+          selectedChildId: message.id,
+          selectionUpdatedAt: Date.now(),
+        }
+      }
+      return item
+    }),
   }
 }

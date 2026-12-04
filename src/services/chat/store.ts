@@ -744,17 +744,34 @@ const mergeLocalAndCloudSession = (
   const messages = new Map<string, Message>()
   const order = new Map<string, number>()
   const localMessages = new Map(local.messages.map((message) => [message.id, message]))
-  const localIsNewer = local.updatedAt > cloud.updatedAt
   let index = 0
 
   // 云端消息为基础；本地会话更新时，保留本地较新的分支选择。
   for (const message of cloud.messages) {
     const localMessage = localMessages.get(message.id)
 
+    const localSelectionAt = localMessage?.selectionUpdatedAt ?? 0
+    const cloudSelectionAt = message.selectionUpdatedAt ?? 0
+    const localRootSelectionAt = localMessage?.rootSelectionUpdatedAt ?? 0
+    const cloudRootSelectionAt = message.rootSelectionUpdatedAt ?? 0
+
     messages.set(
       message.id,
-      localIsNewer && localMessage
-        ? { ...message, selectedChildId: localMessage.selectedChildId }
+      localMessage
+        ? {
+            ...message,
+            ...(localSelectionAt > cloudSelectionAt
+              ? {
+                  selectedChildId: localMessage.selectedChildId,
+                  selectionUpdatedAt: localMessage.selectionUpdatedAt,
+                }
+              : {}),
+            ...(localRootSelectionAt > cloudRootSelectionAt
+              ? {
+                  rootSelectionUpdatedAt: localMessage.rootSelectionUpdatedAt,
+                }
+              : {}),
+          }
         : message
     )
     order.set(message.id, index++)
@@ -774,13 +791,36 @@ const mergeLocalAndCloudSession = (
     return (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0)
   })
 
+  const mergedById = new Map(mergedMessages.map((message) => [message.id, message]))
+  const localRoot = local.rootMessageId
+    ? local.messages.find((message) => message.id === local.rootMessageId)
+    : undefined
+  const cloudRoot = cloud.rootMessageId
+    ? cloud.messages.find((message) => message.id === cloud.rootMessageId)
+    : undefined
+  const localRootSelectionAt = localRoot?.rootSelectionUpdatedAt ?? 0
+  const cloudRootSelectionAt = cloudRoot?.rootSelectionUpdatedAt ?? 0
+
+  let rootMessageId: string | null
+  if (localRootSelectionAt > cloudRootSelectionAt && localRoot) {
+    rootMessageId = localRoot.id
+  } else if (cloudRootSelectionAt > localRootSelectionAt && cloudRoot) {
+    rootMessageId = cloudRoot.id
+  } else {
+    rootMessageId = cloud.rootMessageId ?? local.rootMessageId ?? null
+  }
+
+  if (rootMessageId && !mergedById.has(rootMessageId)) {
+    rootMessageId = null
+  }
+
   return {
     ...cloud,
-    // 标题和更新时间采用较新的会话元数据。
+    // 标题和更新时间采用较新的会话元数据；分支选择独立比较选择时间戳。
     title: local.updatedAt > cloud.updatedAt ? local.title : cloud.title,
     createdAt: Math.min(local.createdAt, cloud.createdAt),
     updatedAt: Math.max(local.updatedAt, cloud.updatedAt),
-    rootMessageId: local.rootMessageId ?? cloud.rootMessageId ?? null,
+    rootMessageId,
     messages: mergedMessages,
   }
 }
