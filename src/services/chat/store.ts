@@ -435,6 +435,50 @@ const settleInterrupted = (session: Session): Session => {
   }
 }
 
+/**
+ * 启动后补传本地会话，弥补页面关闭或刷新时尚未完成的云端同步。
+ * 只扫描 IndexedDB 中的本地会话，不处理云端独有会话。
+ */
+const syncLocalSessions = async (
+  summaries: SessionSummary[],
+  epoch: number,
+): Promise<void> => {
+  if (!isSupabaseConfigured) return
+
+  for (const summary of summaries) {
+    if (
+      epoch !== historyEpoch ||
+      get().importingHistory
+    ) return
+
+    const id = summary.id
+
+    if (
+      deletingSessions.has(id) ||
+      unsavedSessions.has(id) ||
+      getStreamController(id)
+    ) continue
+
+    try {
+      const session = getSession(id) ?? await db.loadSession(id)
+
+      if (
+        !session ||
+        epoch !== historyEpoch ||
+        get().importingHistory ||
+        deletingSessions.has(id) ||
+        unsavedSessions.has(id) ||
+        getStreamController(id)
+      ) continue
+
+      await syncSession(session)
+    } catch (error) {
+      // 单个会话失败不影响其他会话；syncSession 自身负责失败重试。
+      console.error(`Startup cloud sync failed (${id}):`, error)
+    }
+  }
+}
+
 export const initChat = (): Promise<void> => {
   if (get().ready) {
     return Promise.resolve()
@@ -469,6 +513,8 @@ export const initChat = (): Promise<void> => {
 
       if (epoch === historyEpoch) {
         set({ ready: true, sessions: sortSessions(summaries) })
+        // 后台补传本地会话，不阻塞聊天界面启动。
+        void syncLocalSessions(localSummaries, epoch)
       }
     } catch (error) {
       if (epoch === historyEpoch) {
