@@ -347,15 +347,15 @@ export const pauseSessionSync = async (
     scheduledTasks.delete(sessionId)
   }
 
-  // 不清除 queuedSessions：其中可能保存着尚未上传的最新消息。
-
-  try {
-    while (inFlight.has(sessionId)) {
-      await inFlight.get(sessionId)
+  // 保留 queuedSessions。上传失败也不能解除暂停，否则读取期间可能发生旧快照上传。
+  while (inFlight.has(sessionId)) {
+    const task = inFlight.get(sessionId)
+    if (!task) break
+    try {
+      await task
+    } catch {
+      // 上传失败时保留队列快照；继续保持暂停，让调用方仍可安全读取云端。
     }
-  } catch (error) {
-    pausedSessions.delete(sessionId)
-    throw error
   }
 
   let resumed = false
@@ -364,7 +364,6 @@ export const pauseSessionSync = async (
     resumed = true
     pausedSessions.delete(sessionId)
 
-    // 恢复后继续上传暂停期间保留的最新快照。
     if (queuedSessions.has(sessionId)) {
       void runQueuedSync(sessionId).catch((error: unknown) => {
         console.error('Cloud sync failed:', error)
@@ -372,7 +371,6 @@ export const pauseSessionSync = async (
     }
   }
 }
-
 
 /**
  * 从 Supabase Storage 下载会话中的附件原件。
@@ -449,86 +447,187 @@ export const loadCloudSessionSummaries = async (): Promise<SessionSummary[]> => 
   }))
 }
 
-/** 分页读取云端完整会话，避免单次查询超过 Supabase 默认行数限制。 */
-export const loadCloudSession = async (id: string): Promise<Session | null> => {
-  if (!isSupabaseConfigured) return null
+type CloudSyncCursor = {
+  serverSequence: number
+  updatedAt: string
+}
+
+type CloudSessionSnapshot = {
+  session: Session
+  cursor: CloudSyncCursor
+}
+
+const CLOUD_PAGE_SIZE = 1000
+const CLOUD_UPDATE_OVERLAP_MS = 120_000
+
+const mapCloudMessage = (row: any): Message => {
+  const metadata = row.metadata ?? {}
+
+  if (row.role === 'user') {
+    return {
+      id: row.id,
+      role: 'user',
+      content: row.content ?? '',
+      files: Array.isArray(metadata.files) ? metadata.files : [],
+      createdAt: Number(row.created_at),
+      parentId: row.parent_id ?? null,
+      selectedChildId: row.selected_child_id ?? undefined,
+    }
+  }
+
+  return {
+    id: row.id,
+    role: 'assistant',
+    createdAt: Number(row.created_at),
+    model: metadata.model ?? null,
+    thinking: metadata.thinking,
+    search: metadata.search,
+    latestReminder: metadata.latestReminder,
+    prefix: metadata.prefix ?? false,
+    status: metadata.status ?? 'done',
+    blocks: Array.isArray(row.blocks) ? row.blocks : [],
+    stopReason: metadata.stopReason,
+    stopDetails: metadata.stopDetails,
+    usage: metadata.usage,
+    error: metadata.error,
+    parentId: row.parent_id ?? null,
+    selectedChildId: row.selected_child_id ?? undefined,
+  } as Message
+}
+
+const loadCloudConversation = async (id: string) => {
   const { data: authData, error: authError } = await supabase.auth.getUser()
   if (authError) throw authError
   if (!authData.user) throw new Error('请先登录云端账号')
 
-  const { data: conversation, error: conversationError } = await supabase
+  const { data, error } = await supabase
     .from('conversations')
     .select('id,title,created_at,updated_at,root_message_id')
     .eq('id', id)
     .maybeSingle()
 
-  if (conversationError) throw conversationError
-  if (!conversation) return null
+  if (error) throw error
+  return data
+}
 
-  const pageSize = 1000
+const loadCloudRows = async (
+  id: string,
+  mode: 'all' | 'sequence' | 'updated',
+  cursor?: CloudSyncCursor
+): Promise<any[]> => {
   const rows: any[] = []
 
-  for (let start = 0; ; start += pageSize) {
-    const { data, error } = await supabase
+  for (let from = 0; ; from += CLOUD_PAGE_SIZE) {
+    let query = supabase
       .from('messages')
-      .select('id,role,content,blocks,metadata,parent_id,selected_child_id,created_at,server_sequence')
+      .select('id,role,content,blocks,metadata,parent_id,selected_child_id,created_at,server_sequence,updated_at')
       .eq('conversation_id', id)
-      .order('server_sequence', { ascending: true })
-      .range(start, start + pageSize - 1)
 
-    if (error) throw error
-
-    const batch = data ?? []
-    rows.push(...batch)
-
-    if (batch.length < pageSize) break
-  }
-
-  const messages: Message[] = rows.map((row) => {
-    const metadata = row.metadata ?? {}
-
-    if (row.role === 'user') {
-      return {
-        id: row.id,
-        role: 'user',
-        content: row.content ?? '',
-        files: Array.isArray(metadata.files) ? metadata.files : [],
-        createdAt: Number(row.created_at),
-        parentId: row.parent_id ?? null,
-        selectedChildId: row.selected_child_id ?? undefined,
-      }
+    if (mode === 'sequence' && cursor) {
+      query = query.gt('server_sequence', cursor.serverSequence)
+    } else if (mode === 'updated' && cursor) {
+      const overlap = new Date(
+        Math.max(0, Date.parse(cursor.updatedAt) - CLOUD_UPDATE_OVERLAP_MS)
+      ).toISOString()
+      query = query.gt('updated_at', overlap)
     }
 
-    return {
-      id: row.id,
-      role: 'assistant',
-      createdAt: Number(row.created_at),
-      model: metadata.model ?? null,
-      thinking: metadata.thinking,
-      search: metadata.search,
-      latestReminder: metadata.latestReminder,
-      prefix: metadata.prefix ?? false,
-      status: metadata.status ?? 'done',
-      blocks: Array.isArray(row.blocks) ? row.blocks : [],
-      stopReason: metadata.stopReason,
-      stopDetails: metadata.stopDetails,
-      usage: metadata.usage,
-      error: metadata.error,
-      parentId: row.parent_id ?? null,
-      selectedChildId: row.selected_child_id ?? undefined,
-    } as Message
-  })
+    const { data, error } = await query
+      .order('server_sequence', { ascending: true })
+      .range(from, from + CLOUD_PAGE_SIZE - 1)
+
+    if (error) throw error
+    const batch = data ?? []
+    rows.push(...batch)
+    if (batch.length < CLOUD_PAGE_SIZE) break
+  }
+
+  return rows
+}
+
+const makeCloudSession = (conversation: any, rows: any[]): Session => ({
+  id: conversation.id,
+  title: conversation.title ?? '未命名会话',
+  createdAt: Number(conversation.created_at),
+  updatedAt: Number(conversation.updated_at),
+  rootMessageId: conversation.root_message_id ?? null,
+  messages: rows.map(mapCloudMessage),
+})
+
+/** 首次全量读取：游标直接从同一批消息记录计算，避免全量读取期间产生游标竞态。 */
+export const loadCloudSessionSnapshot = async (
+  id: string
+): Promise<CloudSessionSnapshot | null> => {
+  if (!isSupabaseConfigured) return null
+
+  const conversation = await loadCloudConversation(id)
+  if (!conversation) return null
+
+  const rows = await loadCloudRows(id, 'all')
+  let serverSequence = 0
+  let updatedAt = '1970-01-01T00:00:00.000Z'
+
+  for (const row of rows) {
+    serverSequence = Math.max(serverSequence, Number(row.server_sequence) || 0)
+    if (row.updated_at && Date.parse(row.updated_at) > Date.parse(updatedAt)) {
+      updatedAt = row.updated_at
+    }
+  }
 
   return {
-    id: conversation.id,
-    title: conversation.title ?? '未命名会话',
-    createdAt: Number(conversation.created_at),
-    updatedAt: Number(conversation.updated_at),
-    rootMessageId: conversation.root_message_id ?? null,
-    messages,
+    session: makeCloudSession(conversation, rows),
+    cursor: { serverSequence, updatedAt },
   }
 }
 
+/** 保留原全量读取接口，供其他现有调用继续使用。 */
+export const loadCloudSession = async (id: string): Promise<Session | null> => {
+  const snapshot = await loadCloudSessionSnapshot(id)
+  return snapshot?.session ?? null
+}
+
+/**
+ * 有游标时只取新增消息和近期更新消息；无游标时执行一次全量初始化。
+ * 两路查询按 ID 合并，防止同一条消息同时满足两个条件而重复合并。
+ */
+export const loadCloudSessionDelta = async (
+  id: string,
+  cursor?: CloudSyncCursor
+): Promise<CloudSessionSnapshot | null> => {
+  if (!isSupabaseConfigured) return null
+  if (!cursor) return loadCloudSessionSnapshot(id)
+
+  const conversation = await loadCloudConversation(id)
+  if (!conversation) return null
+
+  const [newRows, updatedRows] = await Promise.all([
+    loadCloudRows(id, 'sequence', cursor),
+    loadCloudRows(id, 'updated', cursor),
+  ])
+
+  const byId = new Map<string, any>()
+  for (const row of newRows) byId.set(row.id, row)
+  for (const row of updatedRows) byId.set(row.id, row)
+
+  const rows = [...byId.values()].sort(
+    (a, b) => Number(a.server_sequence) - Number(b.server_sequence)
+  )
+
+  let serverSequence = cursor.serverSequence
+  let updatedAt = cursor.updatedAt
+
+  for (const row of rows) {
+    serverSequence = Math.max(serverSequence, Number(row.server_sequence) || 0)
+    if (row.updated_at && Date.parse(row.updated_at) > Date.parse(updatedAt)) {
+      updatedAt = row.updated_at
+    }
+  }
+
+  return {
+    session: makeCloudSession(conversation, rows),
+    cursor: { serverSequence, updatedAt },
+  }
+}
 
 /** 读取当前用户指定会话的云端消息序号，用于摘要覆盖范围校验。 */
 export const loadCloudMessageSequences = async (

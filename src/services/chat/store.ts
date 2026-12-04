@@ -37,9 +37,9 @@ import {
   pauseSessionSync,
   syncSession,
   loadCloudSessionSummaries,
-  loadCloudSession,
+  loadCloudSessionSnapshot,
+  loadCloudSessionDelta,
   loadCloudSessionFiles,
-  hasPendingSessionSync,
 } from '../supabase/sync.js'
 
 import { isSupabaseConfigured } from '../supabase/client.js'
@@ -578,14 +578,14 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
       let stored = await db.loadSession(id)
 
       if (!stored) {
-        // 本地没有该会话时，从云端拉取完整消息并缓存到本地。
-        const cloudSession = await loadCloudSession(id)
-        if (!cloudSession) {
+        // 本地没有该会话时，全量读取一次，并记录后续增量读取游标。
+        const snapshot = await loadCloudSessionSnapshot(id)
+        if (!snapshot) {
           throw new Error(`Session ${id} is missing from local and cloud storage`)
         }
-        const cloudFiles = await loadCloudSessionFiles(cloudSession)
-        await db.saveSession(cloudSession, cloudFiles)
-        stored = cloudSession
+        const cloudFiles = await loadCloudSessionFiles(snapshot.session)
+        await db.saveSession(snapshot.session, cloudFiles, snapshot.cursor)
+        stored = snapshot.session
       }
 
       if (epoch !== historyEpoch || sessionLoads.get(id) !== load) {
@@ -735,120 +735,166 @@ export const selectSession = (id: string) => {
 }
 
 /** 从云端强制刷新指定会话，并同步更新本地缓存。 */
-export const refreshCloudSession = async (id: string): Promise<void> => {
-    const blockedReasons = [
-        get().importingHistory ? '正在导入历史记录' : '',
-    deletingSessions.has(id) ? '会话正在删除' : '',
-    getStreamController(id) ? '会话正在生成回复' : '',
-    unsavedSessions.has(id) ? '会话存在未保存内容' : '',
-    hasPendingSessionSync(id) ? '云端同步尚未完成' : '',
-  ].filter(Boolean)
+/** 按消息 ID 合并本地与云端会话；本地独有消息和分支信息不会被丢弃。 */
+const mergeLocalAndCloudSession = (
+  local: Session | null,
+  cloud: Session,
+): Session => {
+  if (!local) return cloud
 
-  if (blockedReasons.length > 0) {
-    throw new Error(blockedReasons.join('；'))
+  const messages = new Map<string, Message>()
+  const order = new Map<string, number>()
+  let index = 0
+
+  // 先放云端消息，保留云端已有消息的顺序。
+  for (const message of cloud.messages) {
+    messages.set(message.id, message)
+    order.set(message.id, index++)
   }
+
+  // 本地独有消息保留；同 ID 消息以云端版本为准，接收云端对旧消息的更新。
+  for (const message of local.messages) {
+    if (!order.has(message.id)) {
+      order.set(message.id, index++)
+      messages.set(message.id, message)
+    }
+  }
+
+  const mergedMessages = [...messages.values()].sort((a, b) => {
+    const timeDifference = a.createdAt - b.createdAt
+    if (timeDifference !== 0) return timeDifference
+    return (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0)
+  })
+
+  return {
+    ...cloud,
+    // 标题和更新时间采用较新的会话元数据。
+    title: local.updatedAt > cloud.updatedAt ? local.title : cloud.title,
+    createdAt: Math.min(local.createdAt, cloud.createdAt),
+    updatedAt: Math.max(local.updatedAt, cloud.updatedAt),
+    rootMessageId: local.rootMessageId ?? cloud.rootMessageId ?? null,
+    messages: mergedMessages,
+  }
+}
+
+/** 从云端补齐指定会话；合并后再落盘，不以云端快照直接覆盖本地。 */
+export const refreshCloudSession = async (id: string): Promise<void> => {
+  if (!isSupabaseConfigured) return
+
+  if (get().importingHistory) {
+    throw new Error('正在导入历史记录，暂时不能刷新会话')
+  }
+  if (deletingSessions.has(id)) {
+    throw new Error('会话正在删除，暂时不能刷新')
+  }
+  if (getStreamController(id)) return
 
   const resumeSync = await pauseSessionSync(id)
+
   try {
+    if (get().importingHistory || deletingSessions.has(id) || getStreamController(id)) return
 
-  // 暂停期间可能仍有待上传快照，存在时绝不使用旧云端数据覆盖本地。
-  if (hasPendingSessionSync(id) || unsavedSessions.has(id)) {
-    throw new Error('会话存在尚未完成的本地或云端同步，已跳过刷新')
-  }
-
-  // 等待该会话已有的读取任务结束，避免并发覆盖。
-  const pending = sessionLoads.get(id)
-  if (pending) {
-    await pending.promise
-  }
-
-  const epoch = historyEpoch
-  const load = { promise: Promise.resolve() }
-  sessionLoads.set(id, load)
-
-  load.promise = (async () => {
-    try {
-      const cloudSession = await loadCloudSession(id)
-
-      if (!cloudSession) {
-        throw new Error('云端没有找到该会话')
-      }
-
-      const cloudFiles = await loadCloudSessionFiles(cloudSession)
-
-      if (epoch !== historyEpoch || get().importingHistory) {
-        return
-      }
-
-      // 下载期间如果出现本地修改或待同步快照，放弃旧云端快照。
-      if (unsavedSessions.has(id) || hasPendingSessionSync(id)) {
-        return
-      }
-
-      // 更新本地会话及附件，不删除其他会话。
-      await db.saveSession(cloudSession, cloudFiles)
-
-      if (
-        epoch !== historyEpoch ||
-        get().importingHistory ||
-        unsavedSessions.has(id) ||
-        hasPendingSessionSync(id)
-      ) {
-        return
-      }
-
-      const session = settleInterrupted(normalizeSession(cloudSession))
-      const summary = toSessionSummary(session)
-
-      touchSession(id)
-
-      set((state) => ({
-        sessions: sortSessions([
-          summary,
-          ...state.sessions.filter((item) => item.id !== id),
-        ]),
-        sessionCache: {
-          ...state.sessionCache,
-          [id]: session,
-        },
-        sessionLoadErrors: {
-          ...state.sessionLoadErrors,
-          [id]: false,
-        },
-      }))
-
-      trimSessionCache()
-    } finally {
-      if (sessionLoads.get(id) === load) {
-        sessionLoads.delete(id)
-      }
+    await waitForSessionSaves(id)
+    if (unsavedSessions.has(id)) {
+      throw new Error('本地会话仍有未保存内容，暂缓云端刷新')
     }
-  })()
 
-  await load.promise
+    const pending = sessionLoads.get(id)
+    if (pending) await pending.promise
+
+    const epoch = historyEpoch
+    const load = { promise: Promise.resolve() }
+    sessionLoads.set(id, load)
+
+    load.promise = (async () => {
+      try {
+        const cursor = await db.getCloudSyncCursor(id)
+        const snapshot = cursor
+          ? await loadCloudSessionDelta(id, cursor)
+          : await loadCloudSessionSnapshot(id)
+
+        if (!snapshot) throw new Error('云端没有找到该会话')
+
+        const cloudFiles = await loadCloudSessionFiles(snapshot.session)
+
+        if (epoch !== historyEpoch || get().importingHistory) return
+        if (deletingSessions.has(id) || getStreamController(id)) return
+
+        await waitForSessionSaves(id)
+        if (unsavedSessions.has(id)) {
+          throw new Error('读取云端期间本地出现未保存内容，已保留本地数据')
+        }
+
+        const localSession = getSession(id) ?? (await db.loadSession(id)) ?? null
+        const merged = mergeLocalAndCloudSession(localSession, snapshot.session)
+        const session = settleInterrupted(normalizeSession(merged))
+
+        if (epoch !== historyEpoch || get().importingHistory) return
+        if (deletingSessions.has(id) || getStreamController(id)) return
+
+        const saveVersion = sessionSaveRequestedVersions.get(id) ?? 0
+
+        // 先保存会话和本轮附件，再推进游标；保存失败时下次会重读本轮数据。
+        await db.saveSession(session, cloudFiles, snapshot.cursor)
+
+        if (epoch !== historyEpoch || get().importingHistory) return
+
+        const latestVersion = sessionSaveRequestedVersions.get(id) ?? 0
+        if (latestVersion !== saveVersion || unsavedSessions.has(id)) {
+          persist(id)
+          return
+        }
+
+        const summary = toSessionSummary(session)
+        touchSession(id)
+
+        set((state) => ({
+          sessions: sortSessions([
+            summary,
+            ...state.sessions.filter((item) => item.id !== id),
+          ]),
+          sessionCache: {
+            ...state.sessionCache,
+            [id]: session,
+          },
+          sessionLoadErrors: {
+            ...state.sessionLoadErrors,
+            [id]: false,
+          },
+        }))
+
+        trimSessionCache()
+      } finally {
+        if (sessionLoads.get(id) === load) {
+          sessionLoads.delete(id)
+        }
+      }
+    })()
+
+    await load.promise
   } finally {
     resumeSync()
   }
 }
 
-let activeCloudRefresh: Promise<void> | undefined
+const activeCloudRefreshes = new Map<string, Promise<void>>()
 
 /** 刷新当前打开的会话。 */
+/** 刷新当前打开的会话；不同会话的刷新任务彼此独立。 */
 export const refreshActiveCloudSession = async (): Promise<void> => {
-  if (activeCloudRefresh) {
-    return activeCloudRefresh
-  }
-
   const id = get().activeId
   if (!id) return
 
+  const existing = activeCloudRefreshes.get(id)
+  if (existing) return existing
+
   const task = refreshCloudSession(id).finally(() => {
-    if (activeCloudRefresh === task) {
-      activeCloudRefresh = undefined
+    if (activeCloudRefreshes.get(id) === task) {
+      activeCloudRefreshes.delete(id)
     }
   })
 
-  activeCloudRefresh = task
+  activeCloudRefreshes.set(id, task)
   return task
 }
 

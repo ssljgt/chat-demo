@@ -2,7 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 12
+const DB_VERSION = 13
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
 export type StoredFile = {
@@ -37,6 +37,11 @@ interface ChatDB extends DBSchema {
   filesStaging: { key: string; value: StoredFile }
   /** 尚未发送的输入草稿，独立于会话记录保存 */
   drafts: { key: string; value: StoredDraft }
+  /** 云端消息增量读取游标；独立于 Session/Message */
+  cloudSyncCursors: {
+    key: string
+    value: { id: string; serverSequence: number; updatedAt: string }
+  }
 }
 
 let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
@@ -73,6 +78,9 @@ const getDB = () =>
       if (!db.objectStoreNames.contains('drafts')) {
         db.createObjectStore('drafts', { keyPath: 'id' })
       }
+      if (!db.objectStoreNames.contains('cloudSyncCursors')) {
+        db.createObjectStore('cloudSyncCursors', { keyPath: 'id' })
+      }
       const summaries = db.objectStoreNames.contains('sessionSummaries')
         ? tx.objectStore('sessionSummaries')
         : db.createObjectStore('sessionSummaries', { keyPath: 'id' })
@@ -86,15 +94,41 @@ const getDB = () =>
     throw error
   }))
 
+
+/** 读取会话的云端增量游标；不存在表示需要首次全量读取。 */
+export const getCloudSyncCursor = async (
+  id: string
+): Promise<{ serverSequence: number; updatedAt: string } | undefined> => {
+  const value = await (await getDB()).get('cloudSyncCursors', id)
+  return value
+    ? { serverSequence: value.serverSequence, updatedAt: value.updatedAt }
+    : undefined
+}
+
+/** 只有会话及附件成功落盘后才调用，避免游标领先于本地数据。 */
+export const saveCloudSyncCursor = async (
+  id: string,
+  cursor: { serverSequence: number; updatedAt: string }
+): Promise<void> => {
+  await (await getDB()).put('cloudSyncCursors', { id, ...cursor })
+}
+
 export const loadSessionSummaries = async (): Promise<SessionSummary[]> =>
   (await (await getDB()).getAll('sessionSummaries')).map(toSessionSummary)
 
 export const loadSession = async (id: string): Promise<Session | undefined> =>
   (await getDB()).get('sessions', id)
 
-export const saveSession = async (session: Session, files: StoredFile[] = []): Promise<void> => {
+export const saveSession = async (
+  session: Session,
+  files: StoredFile[] = [],
+  cursor?: { serverSequence: number; updatedAt: string }
+): Promise<void> => {
   const summary = storedSummary(session)
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
+  const tx = (await getDB()).transaction(
+    ['sessions', 'sessionSummaries', 'files', 'cloudSyncCursors'],
+    'readwrite'
+  )
   await Promise.all([
     (async () => {
       try {
@@ -103,6 +137,9 @@ export const saveSession = async (session: Session, files: StoredFile[] = []): P
         }
         await tx.objectStore('sessions').put(session)
         await tx.objectStore('sessionSummaries').put(summary)
+        if (cursor) {
+          await tx.objectStore('cloudSyncCursors').put({ id: session.id, ...cursor })
+        }
       } catch (error) {
         abortTransaction(tx)
         throw error
@@ -136,7 +173,7 @@ export const renameSession = async (id: string, title: string): Promise<void> =>
 
 /** 删除会话，仅清理已无会话引用的本地原件；远端文件不删。 */
 export const deleteSession = async (sessionId: string): Promise<void> => {
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
+  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files', 'cloudSyncCursors'], 'readwrite')
   await Promise.all([
     (async () => {
       try {
@@ -144,6 +181,7 @@ export const deleteSession = async (sessionId: string): Promise<void> => {
         const summary = await summaries.get(sessionId)
         await tx.objectStore('sessions').delete(sessionId)
         await summaries.delete(sessionId)
+        await tx.objectStore('cloudSyncCursors').delete(sessionId)
         for (const id of summary?.fileIds ?? []) {
           if ((await summaries.index('fileIds').count(id)) === 0) {
             await tx.objectStore('files').delete(id)
@@ -221,7 +259,7 @@ export const updateStagingFileTypes = async (types: ReadonlyMap<string, string>)
 export const commitStaging = async (): Promise<SessionSummary[]> => {
   const summaries: SessionSummary[] = []
   const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
+    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'cloudSyncCursors'],
     'readwrite'
   )
   const move = async (from: 'sessionsStaging' | 'filesStaging', to: 'sessions' | 'files') => {
@@ -230,6 +268,7 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
       await target.clear()
       if (to === 'sessions') {
         await tx.objectStore('sessionSummaries').clear()
+        await tx.objectStore('cloudSyncCursors').clear()
       }
       for (
         let cursor = await tx.objectStore(from).openCursor();
