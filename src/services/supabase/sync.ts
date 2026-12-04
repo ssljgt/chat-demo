@@ -1,5 +1,5 @@
 
-import { supabase } from './client.js'
+import { supabase, isSupabaseConfigured } from './client.js'
 import type { Session, Message, SessionSummary } from '../chat/types.js'
 
 /** 已成功同步的消息快照，用于避免重复上传 */
@@ -14,6 +14,36 @@ const retryTasks = new Map<string, ReturnType<typeof setTimeout>>()
 const retryAttempts = new Map<string, number>()
 /** 正在强制刷新的会话，暂停普通云端同步 */
 const pausedSessions = new Set<string>()
+
+/** 写入云端同步诊断；诊断失败绝不影响正常同步 */
+const writeSyncDiagnostic = async (
+  sessionId: string,
+  stage: string,
+  details: Record<string, unknown> = {},
+) => {
+  try {
+    const { data } = await supabase.auth.getSession()
+    const user = data.session?.user
+    if (!user) return
+
+    const { error } = await supabase.from('audit_logs').insert({
+      id: crypto.randomUUID(),
+      user_id: user.id,
+      action: 'sync_diagnostic',
+      entity_type: 'conversation',
+      entity_id: sessionId,
+      details: {
+        stage,
+        timestamp: new Date().toISOString(),
+        ...details,
+      },
+    })
+
+    if (error) console.warn('[sync diagnostic] write failed:', error.message)
+  } catch (error) {
+    console.warn('[sync diagnostic] unexpected failure:', error)
+  }
+}
 
 /** 流式回复期间的同步间隔 */
 const STREAM_SYNC_INTERVAL = 10_000
@@ -71,17 +101,27 @@ const getMessagePayload = (message: Message) => {
 
 /** 将一个会话快照同步到 Supabase */
 const syncSnapshot = async (session: Session) => {
+  if (!isSupabaseConfigured) return
+
+  const messageCount = session.messages.length
+  await writeSyncDiagnostic(session.id, 'sync_started', { messageCount })
+
   const { data, error: authError } = await supabase.auth.getUser()
 
   if (authError) {
+    await writeSyncDiagnostic(session.id, 'auth_failed', {
+      messageCount, error: authError.message,
+    })
     throw authError
   }
 
   const user = data.user
-
   if (!user) {
+    await writeSyncDiagnostic(session.id, 'auth_missing_user', { messageCount })
     throw new Error('请先登录云端账号')
   }
+
+  await writeSyncDiagnostic(session.id, 'auth_success', { messageCount })
 
   const { error: conversationError } = await supabase
     .from('conversations')
@@ -98,8 +138,15 @@ const syncSnapshot = async (session: Session) => {
     )
 
   if (conversationError) {
+    await writeSyncDiagnostic(session.id, 'conversation_upsert_failed', {
+      messageCount, error: conversationError.message,
+    })
     throw conversationError
   }
+
+  await writeSyncDiagnostic(session.id, 'conversation_upsert_success', {
+    messageCount,
+  })
 
   const changedMessages = session.messages
     .map((message) => ({
@@ -112,6 +159,9 @@ const syncSnapshot = async (session: Session) => {
     })
 
   if (changedMessages.length === 0) {
+    await writeSyncDiagnostic(session.id, 'sync_success_no_changes', {
+      messageCount,
+    })
     return
   }
 
@@ -125,6 +175,11 @@ const syncSnapshot = async (session: Session) => {
     .upsert(rows, { onConflict: 'id' })
 
   if (messageError) {
+    await writeSyncDiagnostic(session.id, 'messages_upsert_failed', {
+      messageCount,
+      changedCount: changedMessages.length,
+      error: messageError.message,
+    })
     throw messageError
   }
 
@@ -132,6 +187,11 @@ const syncSnapshot = async (session: Session) => {
     const key = `${user.id}:${session.id}:${message.id}`
     syncedMessages.set(key, JSON.stringify(payload))
   }
+
+  await writeSyncDiagnostic(session.id, 'sync_success', {
+    messageCount,
+    uploadedCount: changedMessages.length,
+  })
 }
 
 /** 执行排队中的同步任务 */
@@ -209,11 +269,21 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
         queuedSessions.set(sessionId, session)
       }
 
+      void writeSyncDiagnostic(sessionId, 'sync_failed', {
+        messageCount: session.messages.length,
+        error: error instanceof Error ? error.message : String(error),
+      })
+
       // 失败后自动重试，间隔逐步增加，最长 60 秒。
       if (!retryTasks.has(sessionId) && !pausedSessions.has(sessionId)) {
         const attempt = (retryAttempts.get(sessionId) ?? 0) + 1
         retryAttempts.set(sessionId, attempt)
         const delay = Math.min(5000 * (2 ** (attempt - 1)), 60000)
+
+        void writeSyncDiagnostic(sessionId, 'retry_scheduled', {
+          attempt,
+          delay,
+        })
 
         const timer = setTimeout(() => {
           retryTasks.delete(sessionId)
@@ -248,6 +318,7 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
 
 /** 同步一个会话；流式期间节流，回复结束后立即同步 */
 export const syncSession = (session: Session): Promise<void> => {
+  if (!isSupabaseConfigured) return Promise.resolve()
   // 即使正在暂停，也要保留最新快照，不能丢弃本地修改。
   queuedSessions.set(session.id, session)
 
@@ -310,6 +381,7 @@ export const pauseSessionSync = async (
 export const loadCloudSessionFiles = async (
   session: Session,
 ): Promise<Array<{ id: string; blob: Blob }>> => {
+  if (!isSupabaseConfigured) return []
   const files = new Map<string, string>()
 
   for (const message of session.messages) {
@@ -357,6 +429,7 @@ export const loadCloudSessionFiles = async (
 
 /** 读取当前账号的云端会话列表。 */
 export const loadCloudSessionSummaries = async (): Promise<SessionSummary[]> => {
+  if (!isSupabaseConfigured) return []
   const { data: authData, error: authError } = await supabase.auth.getUser()
   if (authError) throw authError
   if (!authData.user) return []
@@ -378,6 +451,7 @@ export const loadCloudSessionSummaries = async (): Promise<SessionSummary[]> => 
 
 /** 分页读取云端完整会话，避免单次查询超过 Supabase 默认行数限制。 */
 export const loadCloudSession = async (id: string): Promise<Session | null> => {
+  if (!isSupabaseConfigured) return null
   const { data: authData, error: authError } = await supabase.auth.getUser()
   if (authError) throw authError
   if (!authData.user) throw new Error('请先登录云端账号')
@@ -460,6 +534,7 @@ export const loadCloudSession = async (id: string): Promise<Session | null> => {
 export const loadCloudMessageSequences = async (
   conversationId: string
 ): Promise<Map<string, number>> => {
+  if (!isSupabaseConfigured) return new Map()
   const { data: userData, error: userError } = await supabase.auth.getUser()
   if (userError) throw userError
   if (!userData.user) return new Map()
