@@ -743,15 +743,24 @@ const mergeLocalAndCloudSession = (
 
   const messages = new Map<string, Message>()
   const order = new Map<string, number>()
+  const localMessages = new Map(local.messages.map((message) => [message.id, message]))
+  const localIsNewer = local.updatedAt > cloud.updatedAt
   let index = 0
 
-  // 先放云端消息，保留云端已有消息的顺序。
+  // 云端消息为基础；本地会话更新时，保留本地较新的分支选择。
   for (const message of cloud.messages) {
-    messages.set(message.id, message)
+    const localMessage = localMessages.get(message.id)
+
+    messages.set(
+      message.id,
+      localIsNewer && localMessage
+        ? { ...message, selectedChildId: localMessage.selectedChildId }
+        : message
+    )
     order.set(message.id, index++)
   }
 
-  // 本地独有消息保留；同 ID 消息以云端版本为准，接收云端对旧消息的更新。
+  // 本地独有消息保留。
   for (const message of local.messages) {
     if (!order.has(message.id)) {
       order.set(message.id, index++)
@@ -1128,7 +1137,20 @@ export const selectMessageVersion = (sessionId: string, messageId: string) => {
   if (getStreamController(sessionId)) {
     return
   }
-  updateSession(sessionId, (session) => selectVersion(session, messageId))
+
+  updateSession(sessionId, (session) => {
+    const selected = selectVersion(session, messageId)
+
+    if (selected === session) {
+      return session
+    }
+
+    return {
+      ...selected,
+      updatedAt: Date.now(),
+    }
+  })
+
   persist(sessionId)
 }
 
