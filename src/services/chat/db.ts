@@ -2,7 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 13
+const DB_VERSION = 15
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
 export type StoredFile = {
@@ -41,6 +41,23 @@ interface ChatDB extends DBSchema {
   cloudSyncCursors: {
     key: string
     value: { id: string; serverSequence: number; updatedAt: string }
+  }
+  /** 本地已保存、仍需上传云端的会话版本 */
+  cloudSyncQueue: {
+    key: string
+    value: { id: string; revision: number; updatedAt: number }
+  }
+  /** 逐消息持久化上传队列；id 使用消息 ID，保证同一消息只有一个任务。 */
+  messageSyncQueue: {
+    key: string
+    value: {
+      id: string
+      conversationId: string
+      revision: number
+      order: number
+      updatedAt: number
+    }
+    indexes: { conversationId: string }
   }
 }
 
@@ -81,6 +98,15 @@ const getDB = () =>
       if (!db.objectStoreNames.contains('cloudSyncCursors')) {
         db.createObjectStore('cloudSyncCursors', { keyPath: 'id' })
       }
+      if (!db.objectStoreNames.contains('cloudSyncQueue')) {
+        db.createObjectStore('cloudSyncQueue', { keyPath: 'id' })
+      }
+      const messageSyncQueue = db.objectStoreNames.contains('messageSyncQueue')
+        ? tx.objectStore('messageSyncQueue')
+        : db.createObjectStore('messageSyncQueue', { keyPath: 'id' })
+      if (!messageSyncQueue.indexNames.contains('conversationId')) {
+        messageSyncQueue.createIndex('conversationId', 'conversationId')
+      }
       const summaries = db.objectStoreNames.contains('sessionSummaries')
         ? tx.objectStore('sessionSummaries')
         : db.createObjectStore('sessionSummaries', { keyPath: 'id' })
@@ -113,6 +139,109 @@ export const saveCloudSyncCursor = async (
   await (await getDB()).put('cloudSyncCursors', { id, ...cursor })
 }
 
+/**
+ * 标记会话需要上传。revision 单调递增，用于防止旧上传完成时清除新任务。
+ */
+export const markCloudSyncPending = async (id: string): Promise<number> => {
+  const tx = (await getDB()).transaction('cloudSyncQueue', 'readwrite')
+  const store = tx.objectStore('cloudSyncQueue')
+  const current = await store.get(id)
+  const revision = (current?.revision ?? 0) + 1
+  await store.put({ id, revision, updatedAt: Date.now() })
+  await tx.done
+  return revision
+}
+
+/** 读取当前待上传版本 */
+export const getCloudSyncPendingRevision = async (
+  id: string
+): Promise<number | undefined> =>
+  (await (await getDB()).get('cloudSyncQueue', id))?.revision
+
+/** 只清除上传开始时对应的版本；期间若产生新修改则保留队列项 */
+export const clearCloudSyncPending = async (
+  id: string,
+  revision: number
+): Promise<void> => {
+  const tx = (await getDB()).transaction('cloudSyncQueue', 'readwrite')
+  const store = tx.objectStore('cloudSyncQueue')
+  const current = await store.get(id)
+  if (current?.revision === revision) {
+    await store.delete(id)
+  }
+  await tx.done
+}
+
+/** 启动时读取持久化队列 */
+export const loadCloudSyncPendingIds = async (): Promise<string[]> =>
+  (await (await getDB()).getAllKeys('cloudSyncQueue')).map(String)
+
+/** 单条消息的持久化待同步任务。 */
+export type MessageSyncQueueItem = {
+  id: string
+  conversationId: string
+  revision: number
+  order: number
+  updatedAt: number
+}
+
+/** 按会话读取任务，并按本地消息创建顺序排列。 */
+export const loadMessageSyncQueue = async (
+  conversationId: string
+): Promise<MessageSyncQueueItem[]> => {
+  const items = await (await getDB()).getAllFromIndex(
+    'messageSyncQueue',
+    'conversationId',
+    conversationId
+  )
+  return items.sort((a, b) => a.order - b.order || a.updatedAt - b.updatedAt)
+}
+
+/** 启动恢复：旧版本已有的本地消息逐条补入队列，不覆盖已有任务版本。 */
+export const ensureSessionMessagesQueued = async (
+  session: Session
+): Promise<void> => {
+  const tx = (await getDB()).transaction('messageSyncQueue', 'readwrite')
+  const store = tx.objectStore('messageSyncQueue')
+  await Promise.all([
+    (async () => {
+      try {
+        for (let order = 0; order < session.messages.length; order += 1) {
+          const message = session.messages[order]
+          const current = await store.get(message.id)
+          if (!current) {
+            await store.put({
+              id: message.id,
+              conversationId: session.id,
+              revision: 1,
+              order,
+              updatedAt: Date.now(),
+            })
+          }
+        }
+      } catch (error) {
+        abortTransaction(tx)
+        throw error
+      }
+    })(),
+    tx.done,
+  ])
+}
+
+/** 仅在云端确认成功后调用；revision 不一致时保留更新后的任务。 */
+export const clearMessageSyncPending = async (
+  id: string,
+  revision: number
+): Promise<boolean> => {
+  const tx = (await getDB()).transaction('messageSyncQueue', 'readwrite')
+  const store = tx.objectStore('messageSyncQueue')
+  const current = await store.get(id)
+  const cleared = current?.revision === revision
+  if (cleared) await store.delete(id)
+  await tx.done
+  return cleared
+}
+
 export const loadSessionSummaries = async (): Promise<SessionSummary[]> =>
   (await (await getDB()).getAll('sessionSummaries')).map(toSessionSummary)
 
@@ -122,11 +251,12 @@ export const loadSession = async (id: string): Promise<Session | undefined> =>
 export const saveSession = async (
   session: Session,
   files: StoredFile[] = [],
-  cursor?: { serverSequence: number; updatedAt: string }
+  cursor?: { serverSequence: number; updatedAt: string },
+  queueForCloudSync = false
 ): Promise<void> => {
   const summary = storedSummary(session)
   const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'files', 'cloudSyncCursors'],
+    ['sessions', 'sessionSummaries', 'files', 'cloudSyncCursors', 'cloudSyncQueue', 'messageSyncQueue'],
     'readwrite'
   )
   await Promise.all([
@@ -135,10 +265,34 @@ export const saveSession = async (
         for (const file of files) {
           await tx.objectStore('files').put(file)
         }
-        await tx.objectStore('sessions').put(session)
+        const sessions = tx.objectStore('sessions')
+        const previousSession = await sessions.get(session.id)
+        await sessions.put(session)
         await tx.objectStore('sessionSummaries').put(summary)
         if (cursor) {
           await tx.objectStore('cloudSyncCursors').put({ id: session.id, ...cursor })
+        }
+        if (queueForCloudSync) {
+          const queue = tx.objectStore('messageSyncQueue')
+          const previousMessages = new Map(
+            (previousSession?.messages ?? []).map((message) => [message.id, message])
+          )
+
+          for (let order = 0; order < session.messages.length; order += 1) {
+            const message = session.messages[order]
+            const previous = previousMessages.get(message.id)
+
+            if (!previous || JSON.stringify(previous) !== JSON.stringify(message)) {
+              const current = await queue.get(message.id)
+              await queue.put({
+                id: message.id,
+                conversationId: session.id,
+                revision: (current?.revision ?? 0) + 1,
+                order,
+                updatedAt: Date.now(),
+              })
+            }
+          }
         }
       } catch (error) {
         abortTransaction(tx)
@@ -173,7 +327,10 @@ export const renameSession = async (id: string, title: string): Promise<void> =>
 
 /** 删除会话，仅清理已无会话引用的本地原件；远端文件不删。 */
 export const deleteSession = async (sessionId: string): Promise<void> => {
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files', 'cloudSyncCursors'], 'readwrite')
+  const tx = (await getDB()).transaction(
+    ['sessions', 'sessionSummaries', 'files', 'cloudSyncCursors', 'cloudSyncQueue', 'messageSyncQueue'],
+    'readwrite'
+  )
   await Promise.all([
     (async () => {
       try {
@@ -182,6 +339,13 @@ export const deleteSession = async (sessionId: string): Promise<void> => {
         await tx.objectStore('sessions').delete(sessionId)
         await summaries.delete(sessionId)
         await tx.objectStore('cloudSyncCursors').delete(sessionId)
+        await tx.objectStore('cloudSyncQueue').delete(sessionId)
+        const pendingMessageIds = await tx.objectStore('messageSyncQueue')
+          .index('conversationId')
+          .getAllKeys(sessionId)
+        for (const messageId of pendingMessageIds) {
+          await tx.objectStore('messageSyncQueue').delete(messageId)
+        }
         for (const id of summary?.fileIds ?? []) {
           if ((await summaries.index('fileIds').count(id)) === 0) {
             await tx.objectStore('files').delete(id)
@@ -259,7 +423,7 @@ export const updateStagingFileTypes = async (types: ReadonlyMap<string, string>)
 export const commitStaging = async (): Promise<SessionSummary[]> => {
   const summaries: SessionSummary[] = []
   const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'cloudSyncCursors'],
+    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'cloudSyncCursors', 'messageSyncQueue'],
     'readwrite'
   )
   const move = async (from: 'sessionsStaging' | 'filesStaging', to: 'sessions' | 'files') => {
@@ -269,6 +433,7 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
       if (to === 'sessions') {
         await tx.objectStore('sessionSummaries').clear()
         await tx.objectStore('cloudSyncCursors').clear()
+        await tx.objectStore('messageSyncQueue').clear()
       }
       for (
         let cursor = await tx.objectStore(from).openCursor();

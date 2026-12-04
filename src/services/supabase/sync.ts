@@ -1,9 +1,7 @@
+import * as db from '../chat/db.js'
 
 import { supabase, isSupabaseConfigured } from './client.js'
 import type { Session, Message, SessionSummary } from '../chat/types.js'
-
-/** 已成功同步的消息快照，用于避免重复上传 */
-const syncedMessages = new Map<string, string>()
 
 /** 同步状态 */
 const inFlight = new Map<string, Promise<void>>()
@@ -99,36 +97,19 @@ const getMessagePayload = (message: Message) => {
   }
 }
 
-/** 将一个会话快照同步到 Supabase */
-const syncSnapshot = async (session: Session) => {
-  if (!isSupabaseConfigured) return
-
-  const messageCount = session.messages.length
-  await writeSyncDiagnostic(session.id, 'sync_started', { messageCount })
-
+/** 确保会话元数据先于消息写入云端。 */
+const syncConversation = async (session: Session) => {
   const { data, error: authError } = await supabase.auth.getUser()
 
-  if (authError) {
-    await writeSyncDiagnostic(session.id, 'auth_failed', {
-      messageCount, error: authError.message,
-    })
-    throw authError
-  }
+  if (authError) throw authError
+  if (!data.user) throw new Error('请先登录云端账号')
 
-  const user = data.user
-  if (!user) {
-    await writeSyncDiagnostic(session.id, 'auth_missing_user', { messageCount })
-    throw new Error('请先登录云端账号')
-  }
-
-  await writeSyncDiagnostic(session.id, 'auth_success', { messageCount })
-
-  const { error: conversationError } = await supabase
+  const { error } = await supabase
     .from('conversations')
     .upsert(
       {
         id: session.id,
-        user_id: user.id,
+        user_id: data.user.id,
         title: session.title,
         created_at: session.createdAt,
         updated_at: session.updatedAt,
@@ -137,68 +118,36 @@ const syncSnapshot = async (session: Session) => {
       { onConflict: 'id' }
     )
 
-  if (conversationError) {
-    await writeSyncDiagnostic(session.id, 'conversation_upsert_failed', {
-      messageCount, error: conversationError.message,
-    })
-    throw conversationError
-  }
-
-  await writeSyncDiagnostic(session.id, 'conversation_upsert_success', {
-    messageCount,
-  })
-
-  const changedMessages = session.messages
-    .map((message) => ({
-      message,
-      payload: getMessagePayload(message),
-    }))
-    .filter(({ message, payload }) => {
-      const key = `${user.id}:${session.id}:${message.id}`
-      return syncedMessages.get(key) !== JSON.stringify(payload)
-    })
-
-  if (changedMessages.length === 0) {
-    await writeSyncDiagnostic(session.id, 'sync_success_no_changes', {
-      messageCount,
-    })
-    return
-  }
-
-  const rows = changedMessages.map(({ payload }) => ({
-    ...payload,
-    conversation_id: session.id,
-  }))
-
-  const { error: messageError } = await supabase
-    .from('messages')
-    .upsert(rows, { onConflict: 'id' })
-
-  if (messageError) {
-    await writeSyncDiagnostic(session.id, 'messages_upsert_failed', {
-      messageCount,
-      changedCount: changedMessages.length,
-      error: messageError.message,
-    })
-    throw messageError
-  }
-
-  for (const { message, payload } of changedMessages) {
-    const key = `${user.id}:${session.id}:${message.id}`
-    syncedMessages.set(key, JSON.stringify(payload))
-  }
-
-  await writeSyncDiagnostic(session.id, 'sync_success', {
-    messageCount,
-    uploadedCount: changedMessages.length,
-  })
+  if (error) throw error
 }
 
-/** 执行排队中的同步任务 */
+/** 失败任务保留在 IndexedDB，按指数退避自动重试。 */
+const scheduleSessionRetry = (sessionId: string, error: unknown) => {
+  if (retryTasks.has(sessionId) || pausedSessions.has(sessionId)) return
+
+  const attempt = (retryAttempts.get(sessionId) ?? 0) + 1
+  retryAttempts.set(sessionId, attempt)
+  const delay = Math.min(5000 * (2 ** (attempt - 1)), 60000)
+
+  void writeSyncDiagnostic(sessionId, 'message_retry_scheduled', {
+    attempt,
+    delay,
+    error: error instanceof Error ? error.message : String(error),
+  })
+
+  const timer = setTimeout(() => {
+    retryTasks.delete(sessionId)
+    void runQueuedSync(sessionId).catch((retryError: unknown) => {
+      console.error('Cloud message sync retry failed:', retryError)
+    })
+  }, delay)
+
+  retryTasks.set(sessionId, timer)
+}
+
+/** 按持久化顺序逐条上传；确认成功并清除当前 revision 后才处理下一条。 */
 const runQueuedSync = (sessionId: string): Promise<void> => {
-  if (pausedSessions.has(sessionId)) {
-    return Promise.resolve()
-  }
+  if (pausedSessions.has(sessionId)) return Promise.resolve()
 
   const retryTask = retryTasks.get(sessionId)
   if (retryTask) {
@@ -207,135 +156,132 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
   }
 
   const existingTask = inFlight.get(sessionId)
+  if (existingTask) return existingTask
 
-  if (existingTask) {
-    // 前一个任务失败不能阻断后续队列；失败快照仍保留在 queuedSessions。
-    return existingTask
-      .catch(() => undefined)
-      .then(() => runQueuedSync(sessionId))
-  }
+  const task = (async () => {
+    try {
+      while (!pausedSessions.has(sessionId)) {
+        const session = await db.loadSession(sessionId)
 
-  const session = queuedSessions.get(sessionId)
+        if (!session) {
+          queuedSessions.delete(sessionId)
+          return
+        }
 
-  if (!session) {
-    return Promise.resolve()
-  }
+        await syncConversation(session)
 
-  const scheduledTask = scheduledTasks.get(sessionId)
+        const pending = await db.loadMessageSyncQueue(sessionId)
 
-  if (!isSessionStreaming(session)) {
-    if (scheduledTask) {
-      clearTimeout(scheduledTask)
-      scheduledTasks.delete(sessionId)
-    }
-  } else {
-    const lastSync = lastSyncAt.get(sessionId) ?? 0
-    const remaining = STREAM_SYNC_INTERVAL - (Date.now() - lastSync)
+        if (pending.length === 0) {
+          queuedSessions.delete(sessionId)
+          retryAttempts.delete(sessionId)
+          lastSyncAt.set(sessionId, Date.now())
+          return
+        }
 
-    if (remaining > 0) {
-      if (!scheduledTask) {
-        const timer = setTimeout(() => {
-          scheduledTasks.delete(sessionId)
-          void runQueuedSync(sessionId).catch((error: unknown) => {
-            console.error('Cloud sync failed:', error)
-          })
-        }, remaining)
+        // 流式生成时节流，但任务始终留在 IndexedDB。
+        if (isSessionStreaming(session)) {
+          const lastSync = lastSyncAt.get(sessionId) ?? 0
+          const remaining = STREAM_SYNC_INTERVAL - (Date.now() - lastSync)
 
-        scheduledTasks.set(sessionId, timer)
+          if (remaining > 0) {
+            if (!scheduledTasks.has(sessionId)) {
+              const timer = setTimeout(() => {
+                scheduledTasks.delete(sessionId)
+                void runQueuedSync(sessionId).catch((error: unknown) => {
+                  console.error('Cloud message sync failed:', error)
+                })
+              }, remaining)
+              scheduledTasks.set(sessionId, timer)
+            }
+            return
+          }
+        }
+
+        // 每轮只处理队列首项，绝不跳过失败消息。
+        const item = pending[0]
+        const latestSession = await db.loadSession(sessionId)
+        const message = latestSession?.messages.find(
+          (candidate) => candidate.id === item.id
+        )
+
+        // 本地消息已不存在时，清除其孤立任务。
+        if (!message) {
+          await db.clearMessageSyncPending(item.id, item.revision)
+          continue
+        }
+
+        const row = {
+          ...getMessagePayload(message),
+          conversation_id: sessionId,
+        }
+
+        const { data, error } = await supabase
+          .from('messages')
+          .upsert(row as never, { onConflict: 'id' })
+          .select('id,server_sequence')
+          .single()
+
+        if (error) throw error
+        if (!data || data.id !== item.id) {
+          throw new Error(`云端未确认消息写入：${item.id}`)
+        }
+
+        // 只有服务端返回了对应消息记录，才尝试清除任务。
+        // 若上传期间消息再次变化，revision 不匹配，任务会保留并优先重传。
+        const cleared = await db.clearMessageSyncPending(item.id, item.revision)
+        lastSyncAt.set(sessionId, Date.now())
+
+        if (!cleared) continue
+
+        retryAttempts.delete(sessionId)
       }
-
-      return Promise.resolve()
-    }
-  }
-
-  queuedSessions.delete(sessionId)
-
-  let succeeded = false
-
-  const task = syncSnapshot(session)
-    .then(() => {
-      lastSyncAt.set(sessionId, Date.now())
-      succeeded = true
-      retryAttempts.delete(sessionId)
-      const retryTask = retryTasks.get(sessionId)
-      if (retryTask) {
-        clearTimeout(retryTask)
-        retryTasks.delete(sessionId)
-      }
-    })
-    .catch((error: unknown) => {
-      // 上传失败时保留最新快照，等待下一次明确的重试。
-      if (!queuedSessions.has(sessionId)) {
-        queuedSessions.set(sessionId, session)
-      }
-
-      void writeSyncDiagnostic(sessionId, 'sync_failed', {
-        messageCount: session.messages.length,
+    } catch (error) {
+      void writeSyncDiagnostic(sessionId, 'message_sync_failed', {
         error: error instanceof Error ? error.message : String(error),
       })
-
-      // 失败后自动重试，间隔逐步增加，最长 60 秒。
-      if (!retryTasks.has(sessionId) && !pausedSessions.has(sessionId)) {
-        const attempt = (retryAttempts.get(sessionId) ?? 0) + 1
-        retryAttempts.set(sessionId, attempt)
-        const delay = Math.min(5000 * (2 ** (attempt - 1)), 60000)
-
-        void writeSyncDiagnostic(sessionId, 'retry_scheduled', {
-          attempt,
-          delay,
-        })
-
-        const timer = setTimeout(() => {
-          retryTasks.delete(sessionId)
-          void runQueuedSync(sessionId).catch((retryError: unknown) => {
-            console.error('Cloud sync retry failed:', retryError)
-          })
-        }, delay)
-
-        retryTasks.set(sessionId, timer)
-      }
-
+      scheduleSessionRetry(sessionId, error)
       throw error
-    })
-    .finally(() => {
+    } finally {
       inFlight.delete(sessionId)
 
-      // 只有本次上传成功，才自动继续处理后续排队快照。
-      if (queuedSessions.has(sessionId) && !pausedSessions.has(sessionId)) {
-        // 成功或失败后都允许继续处理队列；失败快照由 catch 保留。
-        if (succeeded) {
-          void runQueuedSync(sessionId).catch((error: unknown) => {
-            console.error('Cloud sync failed:', error)
-          })
-        }
+      // 仅在没有失败重试或流式定时任务时继续排空队列。
+      if (
+        queuedSessions.has(sessionId) &&
+        !pausedSessions.has(sessionId) &&
+        !retryTasks.has(sessionId) &&
+        !scheduledTasks.has(sessionId)
+      ) {
+        void runQueuedSync(sessionId).catch((error: unknown) => {
+          console.error('Cloud message sync failed:', error)
+        })
       }
-    })
+    }
+  })()
 
   inFlight.set(sessionId, task)
-
   return task
 }
 
-/** 同步一个会话；流式期间节流，回复结束后立即同步 */
-export const syncSession = (session: Session): Promise<void> => {
-  if (!isSupabaseConfigured) return Promise.resolve()
-  // 即使正在暂停，也要保留最新快照，不能丢弃本地修改。
+/** 同步一个会话：先确保消息任务已持久化，再启动逐条上传。 */
+export const syncSession = async (session: Session): Promise<void> => {
+  if (!isSupabaseConfigured) return
+
+  await db.ensureSessionMessagesQueued(session)
   queuedSessions.set(session.id, session)
 
-  if (pausedSessions.has(session.id)) {
-    return Promise.resolve()
-  }
-
-  return runQueuedSync(session.id)
+  if (pausedSessions.has(session.id)) return
+  await runQueuedSync(session.id)
 }
 
 /** 是否存在尚未完成的云端同步。 */
 export const hasPendingSessionSync = (sessionId: string): boolean =>
   inFlight.has(sessionId) ||
   queuedSessions.has(sessionId) ||
-  scheduledTasks.has(sessionId)
+  scheduledTasks.has(sessionId) ||
+  retryTasks.has(sessionId)
 
-/** 暂停指定会话的普通同步，并等待正在执行的同步结束。 */
+/** 暂停指定会话的普通同步，并等待正在执行的单条上传结束。 */
 export const pauseSessionSync = async (
   sessionId: string,
 ): Promise<() => void> => {
@@ -347,14 +293,19 @@ export const pauseSessionSync = async (
     scheduledTasks.delete(sessionId)
   }
 
-  // 保留 queuedSessions。上传失败也不能解除暂停，否则读取期间可能发生旧快照上传。
+  const retryTask = retryTasks.get(sessionId)
+  if (retryTask) {
+    clearTimeout(retryTask)
+    retryTasks.delete(sessionId)
+  }
+
   while (inFlight.has(sessionId)) {
     const task = inFlight.get(sessionId)
     if (!task) break
     try {
       await task
     } catch {
-      // 上传失败时保留队列快照；继续保持暂停，让调用方仍可安全读取云端。
+      // 失败任务仍保留在 IndexedDB，继续保持暂停。
     }
   }
 
@@ -366,7 +317,7 @@ export const pauseSessionSync = async (
 
     if (queuedSessions.has(sessionId)) {
       void runQueuedSync(sessionId).catch((error: unknown) => {
-        console.error('Cloud sync failed:', error)
+        console.error('Cloud message sync failed:', error)
       })
     }
   }

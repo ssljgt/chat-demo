@@ -272,7 +272,7 @@ const startSessionSave = (sessionId: string) => {
         const files = pendingFiles.get(sessionId)
 
         try {
-          await db.saveSession(snapshot, files)
+          await db.saveSession(snapshot, files, undefined, true)
         } catch (error) {
           db.reportStorageError('save session')(error)
 
