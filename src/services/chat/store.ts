@@ -556,6 +556,9 @@ export const refreshCloudSessions = async (): Promise<void> => {
     if (activeId) {
       await refreshCloudSession(activeId)
     }
+
+    // 登录成功后恢复启动时因未登录而滞留的本地消息上传任务。
+    await resumePendingMessageSync()
   } catch (error) {
     console.error('Cloud session refresh failed:', error)
   }

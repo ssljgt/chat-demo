@@ -224,13 +224,18 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
           conversation_id: sessionId,
         }
 
-        const { error } = await supabase
+        const { data, error } = await supabase
           .from('messages')
           .upsert(row as never, { onConflict: 'id' })
+          .select('id')
+          .single()
 
         if (error) {throw error}
+        if (data?.id !== message.id) {
+          throw new Error(`云端未确认消息写入：${message.id}`)
+        }
 
-        // 只有服务端返回了对应消息记录，才尝试清除任务。
+        // 服务端确认返回对应消息 ID 后，才尝试清除任务。
         // 若上传期间消息再次变化，revision 不匹配，任务会保留并优先重传。
         const cleared = await db.clearMessageSyncPending(
           sessionId,
@@ -301,9 +306,7 @@ export const resumePendingMessageSync = async (): Promise<void> => {
       }
 
       queuedSessions.set(sessionId, session)
-      void runQueuedSync(sessionId).catch((error: unknown) => {
-        console.error('Recovered cloud message sync failed:', error)
-      })
+      await runQueuedSync(sessionId)
     } catch (error) {
       void writeSyncDiagnostic(sessionId, 'message_queue_recovery_failed', {
         error: error instanceof Error ? error.message : String(error),
