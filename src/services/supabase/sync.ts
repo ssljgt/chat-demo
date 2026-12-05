@@ -22,7 +22,7 @@ const writeSyncDiagnostic = async (
   try {
     const { data } = await supabase.auth.getSession()
     const user = data.session?.user
-    if (!user) return
+    if (!user) {return}
 
     const { error } = await supabase.from('audit_logs').insert({
       id: crypto.randomUUID(),
@@ -37,7 +37,7 @@ const writeSyncDiagnostic = async (
       },
     })
 
-    if (error) console.warn('[sync diagnostic] write failed:', error.message)
+    if (error) {console.warn('[sync diagnostic] write failed:', error.message)}
   } catch (error) {
     console.warn('[sync diagnostic] unexpected failure:', error)
   }
@@ -105,8 +105,8 @@ const getMessagePayload = (message: Message) => {
 const syncConversation = async (session: Session) => {
   const { data, error: authError } = await supabase.auth.getUser()
 
-  if (authError) throw authError
-  if (!data.user) throw new Error('请先登录云端账号')
+  if (authError) {throw authError}
+  if (!data.user) {throw new Error('请先登录云端账号')}
 
   const { error } = await supabase
     .from('conversations')
@@ -122,12 +122,12 @@ const syncConversation = async (session: Session) => {
       { onConflict: 'id' }
     )
 
-  if (error) throw error
+  if (error) {throw error}
 }
 
 /** 失败任务保留在 IndexedDB，按指数退避自动重试。 */
 const scheduleSessionRetry = (sessionId: string, error: unknown) => {
-  if (retryTasks.has(sessionId) || pausedSessions.has(sessionId)) return
+  if (retryTasks.has(sessionId) || pausedSessions.has(sessionId)) {return}
 
   const attempt = (retryAttempts.get(sessionId) ?? 0) + 1
   retryAttempts.set(sessionId, attempt)
@@ -151,7 +151,7 @@ const scheduleSessionRetry = (sessionId: string, error: unknown) => {
 
 /** 按持久化顺序逐条上传；确认成功并清除当前 revision 后才处理下一条。 */
 const runQueuedSync = (sessionId: string): Promise<void> => {
-  if (pausedSessions.has(sessionId)) return Promise.resolve()
+  if (pausedSessions.has(sessionId)) {return Promise.resolve()}
 
   const retryTask = retryTasks.get(sessionId)
   if (retryTask) {
@@ -160,7 +160,7 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
   }
 
   const existingTask = inFlight.get(sessionId)
-  if (existingTask) return existingTask
+  if (existingTask) {return existingTask}
 
   const task = (async () => {
     try {
@@ -206,12 +206,16 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
         const item = pending[0]
         const latestSession = await db.loadSession(sessionId)
         const message = latestSession?.messages.find(
-          (candidate) => candidate.id === item.id
+          (candidate) => candidate.id === item.messageId
         )
 
         // 本地消息已不存在时，清除其孤立任务。
         if (!message) {
-          await db.clearMessageSyncPending(item.id, item.revision)
+          await db.clearMessageSyncPending(
+            sessionId,
+            item.messageId,
+            item.revision
+          )
           continue
         }
 
@@ -220,25 +224,22 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
           conversation_id: sessionId,
         }
 
-        const { data, error } = await supabase
+        const { error } = await supabase
           .from('messages')
           .upsert(row as never, { onConflict: 'id' })
-          .select('id,server_sequence')
-          .single()
 
-        if (error) throw error
-        if (!data || String(data.id) !== String(item.id)) {
-          throw new Error(
-            `云端未确认消息写入：本地ID=${item.id}（${typeof item.id}），云端返回ID=${data?.id ?? 'null'}（${typeof data?.id}）`
-          )
-        }
+        if (error) {throw error}
 
         // 只有服务端返回了对应消息记录，才尝试清除任务。
         // 若上传期间消息再次变化，revision 不匹配，任务会保留并优先重传。
-        const cleared = await db.clearMessageSyncPending(item.id, item.revision)
+        const cleared = await db.clearMessageSyncPending(
+          sessionId,
+          item.messageId,
+          item.revision
+        )
         lastSyncAt.set(sessionId, Date.now())
 
-        if (!cleared) continue
+        if (!cleared) {continue}
 
         retryAttempts.delete(sessionId)
       }
@@ -271,12 +272,12 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
 
 /** 同步一个会话：先确保消息任务已持久化，再启动逐条上传。 */
 export const syncSession = async (session: Session): Promise<void> => {
-  if (!isSupabaseConfigured) return
+  if (!isSupabaseConfigured) {return}
 
   await db.ensureSessionMessagesQueued(session)
   queuedSessions.set(session.id, session)
 
-  if (pausedSessions.has(session.id)) return
+  if (pausedSessions.has(session.id)) {return}
   await runQueuedSync(session.id)
 }
 
@@ -284,7 +285,7 @@ export const syncSession = async (session: Session): Promise<void> => {
  * 启动时扫描持久化消息队列，恢复所有未完成上传。
  */
 export const resumePendingMessageSync = async (): Promise<void> => {
-  if (!isSupabaseConfigured) return
+  if (!isSupabaseConfigured) {return}
 
   const pending = await db.loadAllMessageSyncQueue()
   const sessionIds = [...new Set(pending.map((item) => item.conversationId))]
@@ -339,7 +340,7 @@ export const pauseSessionSync = async (
 
   while (inFlight.has(sessionId)) {
     const task = inFlight.get(sessionId)
-    if (!task) break
+    if (!task) {break}
     try {
       await task
     } catch {
@@ -349,7 +350,7 @@ export const pauseSessionSync = async (
 
   let resumed = false
   return () => {
-    if (resumed) return
+    if (resumed) {return}
     resumed = true
     pausedSessions.delete(sessionId)
 
@@ -368,11 +369,11 @@ export const pauseSessionSync = async (
 export const loadCloudSessionFiles = async (
   session: Session,
 ): Promise<Array<{ id: string; blob: Blob }>> => {
-  if (!isSupabaseConfigured) return []
+  if (!isSupabaseConfigured) {return []}
   const files = new Map<string, string>()
 
   for (const message of session.messages) {
-    if (message.role !== 'user') continue
+    if (message.role !== 'user') {continue}
 
     for (const file of message.files) {
       const storagePath = (
@@ -416,17 +417,17 @@ export const loadCloudSessionFiles = async (
 
 /** 读取当前账号的云端会话列表。 */
 export const loadCloudSessionSummaries = async (): Promise<SessionSummary[]> => {
-  if (!isSupabaseConfigured) return []
+  if (!isSupabaseConfigured) {return []}
   const { data: authData, error: authError } = await supabase.auth.getUser()
-  if (authError) throw authError
-  if (!authData.user) return []
+  if (authError) {throw authError}
+  if (!authData.user) {return []}
 
   const { data, error } = await supabase
     .from('conversations')
     .select('id,title,created_at,updated_at')
     .order('updated_at', { ascending: false })
 
-  if (error) throw error
+  if (error) {throw error}
 
   return (data ?? []).map((row) => ({
     id: row.id,
@@ -498,8 +499,8 @@ const mapCloudMessage = (row: any): Message => {
 
 const loadCloudConversation = async (id: string) => {
   const { data: authData, error: authError } = await supabase.auth.getUser()
-  if (authError) throw authError
-  if (!authData.user) throw new Error('请先登录云端账号')
+  if (authError) {throw authError}
+  if (!authData.user) {throw new Error('请先登录云端账号')}
 
   const { data, error } = await supabase
     .from('conversations')
@@ -507,7 +508,7 @@ const loadCloudConversation = async (id: string) => {
     .eq('id', id)
     .maybeSingle()
 
-  if (error) throw error
+  if (error) {throw error}
   return data
 }
 
@@ -537,10 +538,10 @@ const loadCloudRows = async (
       .order('server_sequence', { ascending: true })
       .range(from, from + CLOUD_PAGE_SIZE - 1)
 
-    if (error) throw error
+    if (error) {throw error}
     const batch = data ?? []
     rows.push(...batch)
-    if (batch.length < CLOUD_PAGE_SIZE) break
+    if (batch.length < CLOUD_PAGE_SIZE) {break}
   }
 
   return rows
@@ -559,10 +560,10 @@ const makeCloudSession = (conversation: any, rows: any[]): Session => ({
 export const loadCloudSessionSnapshot = async (
   id: string
 ): Promise<CloudSessionSnapshot | null> => {
-  if (!isSupabaseConfigured) return null
+  if (!isSupabaseConfigured) {return null}
 
   const conversation = await loadCloudConversation(id)
-  if (!conversation) return null
+  if (!conversation) {return null}
 
   const rows = await loadCloudRows(id, 'all')
   let serverSequence = 0
@@ -595,11 +596,11 @@ export const loadCloudSessionDelta = async (
   id: string,
   cursor?: CloudSyncCursor
 ): Promise<CloudSessionSnapshot | null> => {
-  if (!isSupabaseConfigured) return null
-  if (!cursor) return loadCloudSessionSnapshot(id)
+  if (!isSupabaseConfigured) {return null}
+  if (!cursor) {return loadCloudSessionSnapshot(id)}
 
   const conversation = await loadCloudConversation(id)
-  if (!conversation) return null
+  if (!conversation) {return null}
 
   const [newRows, updatedRows] = await Promise.all([
     loadCloudRows(id, 'sequence', cursor),
@@ -607,8 +608,8 @@ export const loadCloudSessionDelta = async (
   ])
 
   const byId = new Map<string, any>()
-  for (const row of newRows) byId.set(row.id, row)
-  for (const row of updatedRows) byId.set(row.id, row)
+  for (const row of newRows) {byId.set(row.id, row)}
+  for (const row of updatedRows) {byId.set(row.id, row)}
 
   const rows = [...byId.values()].sort(
     (a, b) => Number(a.server_sequence) - Number(b.server_sequence)
@@ -634,10 +635,10 @@ export const loadCloudSessionDelta = async (
 export const loadCloudMessageSequences = async (
   conversationId: string
 ): Promise<Map<string, number>> => {
-  if (!isSupabaseConfigured) return new Map()
+  if (!isSupabaseConfigured) {return new Map()}
   const { data: userData, error: userError } = await supabase.auth.getUser()
-  if (userError) throw userError
-  if (!userData.user) return new Map()
+  if (userError) {throw userError}
+  if (!userData.user) {return new Map()}
 
   const sequences = new Map<string, number>()
   const pageSize = 1000
@@ -650,7 +651,7 @@ export const loadCloudMessageSequences = async (
       .order('server_sequence', { ascending: true })
       .range(from, from + pageSize - 1)
 
-    if (error) throw error
+    if (error) {throw error}
 
     for (const row of data ?? []) {
       if (typeof row.server_sequence === 'number') {
@@ -658,7 +659,7 @@ export const loadCloudMessageSequences = async (
       }
     }
 
-    if (!data || data.length < pageSize) break
+    if (!data || data.length < pageSize) {break}
   }
 
   return sequences

@@ -52,6 +52,7 @@ interface ChatDB extends DBSchema {
     key: string
     value: {
       id: string
+      messageId: string
       conversationId: string
       revision: number
       order: number
@@ -179,10 +180,50 @@ export const loadCloudSyncPendingIds = async (): Promise<string[]> =>
 /** 单条消息的持久化待同步任务。 */
 export type MessageSyncQueueItem = {
   id: string
+  messageId: string
   conversationId: string
   revision: number
   order: number
   updatedAt: number
+}
+
+const messageQueueKey = (conversationId: string, messageId: string) =>
+  JSON.stringify([conversationId, messageId])
+
+const normalizeMessageQueueItem = (
+  item: MessageSyncQueueItem
+): MessageSyncQueueItem => ({
+  ...item,
+  messageId: item.messageId ?? item.id,
+  id: messageQueueKey(item.conversationId, item.messageId ?? item.id),
+})
+
+/** 按会话读取任务，并按本地消息创建顺序排列。 */
+const migrateLegacyQueueItems = async (
+  items: MessageSyncQueueItem[]
+): Promise<MessageSyncQueueItem[]> => {
+  const legacy = items.filter((item) =>
+    !item.messageId || item.id !== messageQueueKey(item.conversationId, item.messageId)
+  )
+  if (legacy.length === 0) {return items.map(normalizeMessageQueueItem)}
+
+  const tx = (await getDB()).transaction('messageSyncQueue', 'readwrite')
+  const store = tx.objectStore('messageSyncQueue')
+
+  try {
+    for (const item of legacy) {
+      const normalized = normalizeMessageQueueItem(item)
+      const existing = await store.get(normalized.id)
+      if (!existing) {await store.put(normalized)}
+      if (item.id !== normalized.id) {await store.delete(item.id)}
+    }
+    await tx.done
+  } catch (error) {
+    abortTransaction(tx)
+    throw error
+  }
+
+  return items.map(normalizeMessageQueueItem)
 }
 
 /** 按会话读取任务，并按本地消息创建顺序排列。 */
@@ -194,13 +235,16 @@ export const loadMessageSyncQueue = async (
     'conversationId',
     conversationId
   )
-  return items.sort((a, b) => a.order - b.order || a.updatedAt - b.updatedAt)
+  return (await migrateLegacyQueueItems(items))
+    .sort((a, b) => a.order - b.order || a.updatedAt - b.updatedAt)
 }
 
 /** 读取全部尚未完成的消息上传任务，用于启动恢复。 */
-export const loadAllMessageSyncQueue = async (): Promise<MessageSyncQueueItem[]> =>
-  (await (await getDB()).getAll('messageSyncQueue'))
+export const loadAllMessageSyncQueue = async (): Promise<MessageSyncQueueItem[]> => {
+  const items = await (await getDB()).getAll('messageSyncQueue')
+  return (await migrateLegacyQueueItems(items))
     .sort((a, b) => a.order - b.order || a.updatedAt - b.updatedAt)
+}
 
 /** 启动恢复：旧版本已有的本地消息逐条补入队列，不覆盖已有任务版本。 */
 export const ensureSessionMessagesQueued = async (
@@ -213,10 +257,26 @@ export const ensureSessionMessagesQueued = async (
       try {
         for (let order = 0; order < session.messages.length; order += 1) {
           const message = session.messages[order]
-          const current = await store.get(message.id)
+          const key = messageQueueKey(session.id, message.id)
+          let current = await store.get(key)
+
+          if (!current) {
+            const legacy = await store.get(message.id)
+            if (legacy?.conversationId === session.id) {
+              await store.put({
+                ...normalizeMessageQueueItem(legacy),
+                id: key,
+                messageId: message.id,
+              })
+              if (legacy.id !== key) {await store.delete(legacy.id)}
+              current = await store.get(key)
+            }
+          }
+
           if (!current) {
             await store.put({
-              id: message.id,
+              id: key,
+              messageId: message.id,
               conversationId: session.id,
               revision: 1,
               order,
@@ -235,14 +295,24 @@ export const ensureSessionMessagesQueued = async (
 
 /** 仅在云端确认成功后调用；revision 不一致时保留更新后的任务。 */
 export const clearMessageSyncPending = async (
-  id: string,
+  conversationId: string,
+  messageId: string,
   revision: number
 ): Promise<boolean> => {
   const tx = (await getDB()).transaction('messageSyncQueue', 'readwrite')
   const store = tx.objectStore('messageSyncQueue')
-  const current = await store.get(id)
+  const id = messageQueueKey(conversationId, messageId)
+  let current = await store.get(id)
+
+  if (!current) {
+    const legacy = await store.get(messageId)
+    if (legacy?.conversationId === conversationId) {current = legacy}
+  }
+
   const cleared = current?.revision === revision
-  if (cleared) await store.delete(id)
+  if (current && cleared) {
+    await store.delete(current.id)
+  }
   await tx.done
   return cleared
 }
@@ -288,9 +358,20 @@ export const saveSession = async (
             const previous = previousMessages.get(message.id)
 
             if (!previous || JSON.stringify(previous) !== JSON.stringify(message)) {
-              const current = await queue.get(message.id)
+              const key = messageQueueKey(session.id, message.id)
+              let current = await queue.get(key)
+
+              if (!current) {
+                const legacy = await queue.get(message.id)
+                if (legacy?.conversationId === session.id) {
+                  current = legacy
+                  await queue.delete(legacy.id)
+                }
+              }
+
               await queue.put({
-                id: message.id,
+                id: key,
+                messageId: message.id,
                 conversationId: session.id,
                 revision: (current?.revision ?? 0) + 1,
                 order,
