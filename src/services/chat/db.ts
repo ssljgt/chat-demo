@@ -197,6 +197,11 @@ export const loadMessageSyncQueue = async (
   return items.sort((a, b) => a.order - b.order || a.updatedAt - b.updatedAt)
 }
 
+/** 读取全部尚未完成的消息上传任务，用于启动恢复。 */
+export const loadAllMessageSyncQueue = async (): Promise<MessageSyncQueueItem[]> =>
+  (await (await getDB()).getAll('messageSyncQueue'))
+    .sort((a, b) => a.order - b.order || a.updatedAt - b.updatedAt)
+
 /** 启动恢复：旧版本已有的本地消息逐条补入队列，不覆盖已有任务版本。 */
 export const ensureSessionMessagesQueued = async (
   session: Session

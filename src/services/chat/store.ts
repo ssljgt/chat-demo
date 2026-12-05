@@ -39,8 +39,7 @@ import {
   loadCloudSessionSummaries,
   loadCloudSessionSnapshot,
   loadCloudSessionFiles,
-} from '../supabase/sync.js'
-
+  resumePendingMessageSync } from '../supabase/sync.js'
 import { isSupabaseConfigured } from '../supabase/client.js'
 
 /** deepseek-flash 同时支持深度思考与图片输入 */
@@ -514,6 +513,9 @@ export const initChat = (): Promise<void> => {
         set({ ready: true, sessions: sortSessions(summaries) })
         // 后台补传本地会话，不阻塞聊天界面启动。
         void syncLocalSessions(localSummaries, epoch)
+        void resumePendingMessageSync().catch((error: unknown) => {
+          console.error('Pending message queue recovery failed:', error)
+        })
       }
     } catch (error) {
       if (epoch === historyEpoch) {

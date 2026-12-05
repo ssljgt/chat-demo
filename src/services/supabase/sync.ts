@@ -227,8 +227,10 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
           .single()
 
         if (error) throw error
-        if (!data || data.id !== item.id) {
-          throw new Error(`云端未确认消息写入：${item.id}`)
+        if (!data || String(data.id) !== String(item.id)) {
+          throw new Error(
+            `云端未确认消息写入：本地ID=${item.id}（${typeof item.id}），云端返回ID=${data?.id ?? 'null'}（${typeof data?.id}）`
+          )
         }
 
         // 只有服务端返回了对应消息记录，才尝试清除任务。
@@ -276,6 +278,38 @@ export const syncSession = async (session: Session): Promise<void> => {
 
   if (pausedSessions.has(session.id)) return
   await runQueuedSync(session.id)
+}
+
+/**
+ * 启动时扫描持久化消息队列，恢复所有未完成上传。
+ */
+export const resumePendingMessageSync = async (): Promise<void> => {
+  if (!isSupabaseConfigured) return
+
+  const pending = await db.loadAllMessageSyncQueue()
+  const sessionIds = [...new Set(pending.map((item) => item.conversationId))]
+
+  for (const sessionId of sessionIds) {
+    try {
+      const session = await db.loadSession(sessionId)
+      if (!session) {
+        void writeSyncDiagnostic(sessionId, 'message_queue_session_missing', {
+          pendingCount: pending.filter((item) => item.conversationId === sessionId).length,
+        })
+        continue
+      }
+
+      queuedSessions.set(sessionId, session)
+      void runQueuedSync(sessionId).catch((error: unknown) => {
+        console.error('Recovered cloud message sync failed:', error)
+      })
+    } catch (error) {
+      void writeSyncDiagnostic(sessionId, 'message_queue_recovery_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+      console.error('Message queue recovery failed:', error)
+    }
+  }
 }
 
 /** 是否存在尚未完成的云端同步。 */
