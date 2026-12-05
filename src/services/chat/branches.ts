@@ -11,23 +11,52 @@ const resolveBranchSelections = (session: Session): Session => {
     else children.set(parentId, [message])
   }
 
-  const byId = new Map(session.messages.map((message) => [message.id, message]))
+  const pathLengths = new Map<string, number>()
 
-  const longestPath = (messageId: string, visited: Set<string>): number => {
-    if (visited.has(messageId)) return 0
-    const message = byId.get(messageId)
-    if (!message) return 0
+  // 迭代式后序遍历：每条消息的最长路径只计算一次，避免递归和重复遍历。
+  const longestPath = (startId: string): number => {
+    const cached = pathLengths.get(startId)
+    if (cached !== undefined) return cached
 
-    const nextVisited = new Set(visited)
-    nextVisited.add(messageId)
-    const descendants = children.get(messageId) ?? []
-    let best = 0
+    const stack: { id: string; expanded: boolean }[] = [
+      { id: startId, expanded: false },
+    ]
+    const visiting = new Set<string>()
 
-    for (const child of descendants) {
-      best = Math.max(best, longestPath(child.id, nextVisited))
+    while (stack.length > 0) {
+      const frame = stack.pop()!
+      if (pathLengths.has(frame.id)) continue
+
+      const descendants = children.get(frame.id) ?? []
+
+      if (!frame.expanded) {
+        if (visiting.has(frame.id)) continue
+
+        visiting.add(frame.id)
+        stack.push({ id: frame.id, expanded: true })
+
+        for (let i = descendants.length - 1; i >= 0; i--) {
+          const childId = descendants[i].id
+          if (!pathLengths.has(childId) && !visiting.has(childId)) {
+            stack.push({ id: childId, expanded: false })
+          }
+        }
+      } else {
+        let best = 0
+
+        for (const child of descendants) {
+          const length = pathLengths.get(child.id)
+          if (length !== undefined) {
+            best = Math.max(best, length)
+          }
+        }
+
+        pathLengths.set(frame.id, 1 + best)
+        visiting.delete(frame.id)
+      }
     }
 
-    return 1 + best
+    return pathLengths.get(startId) ?? 1
   }
 
   const messages = session.messages.map((message) => {
@@ -41,10 +70,10 @@ const resolveBranchSelections = (session: Session): Session => {
     if (selectedIsValid) return message
 
     let bestChild = descendants[0]
-    let bestLength = longestPath(bestChild.id, new Set())
+    let bestLength = longestPath(bestChild.id)
 
     for (const child of descendants.slice(1)) {
-      const length = longestPath(child.id, new Set())
+      const length = longestPath(child.id)
       if (length > bestLength) {
         bestChild = child
         bestLength = length
@@ -73,10 +102,10 @@ const resolveBranchSelections = (session: Session): Session => {
     rootMessageId = explicitlySelectedRoots[0].id
   } else if (roots.length > 0) {
     let bestRoot = roots[0]
-    let bestLength = longestPath(bestRoot.id, new Set())
+    let bestLength = longestPath(bestRoot.id)
 
     for (const root of roots.slice(1)) {
-      const length = longestPath(root.id, new Set())
+      const length = longestPath(root.id)
       if (length > bestLength) {
         bestRoot = root
         bestLength = length
