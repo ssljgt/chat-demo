@@ -40,7 +40,13 @@ interface ChatDB extends DBSchema {
   /** 云端消息增量读取游标；独立于 Session/Message */
   cloudSyncCursors: {
     key: string
-    value: { id: string; serverSequence: number; updatedAt: string }
+    value: {
+      id: string
+      serverSequence: number
+      updatedAt: string
+      /** 最近一次全量快照的时间；旧记录没有该字段，读到时按「需要全量」处理 */
+      fullSyncAt?: number
+    }
   }
   /** 本地已保存、仍需上传云端的会话版本 */
   cloudSyncQueue: {
@@ -145,17 +151,21 @@ const getDB = () =>
 /** 读取会话的云端增量游标；不存在表示需要首次全量读取。 */
 export const getCloudSyncCursor = async (
   id: string
-): Promise<{ serverSequence: number; updatedAt: string } | undefined> => {
+): Promise<{ serverSequence: number; updatedAt: string; fullSyncAt?: number } | undefined> => {
   const value = await (await getDB()).get('cloudSyncCursors', id)
   return value
-    ? { serverSequence: value.serverSequence, updatedAt: value.updatedAt }
+    ? {
+        serverSequence: value.serverSequence,
+        updatedAt: value.updatedAt,
+        fullSyncAt: value.fullSyncAt,
+      }
     : undefined
 }
 
 /** 只有会话及附件成功落盘后才调用，避免游标领先于本地数据。 */
 export const saveCloudSyncCursor = async (
   id: string,
-  cursor: { serverSequence: number; updatedAt: string }
+  cursor: { serverSequence: number; updatedAt: string; fullSyncAt?: number }
 ): Promise<void> => {
   await (await getDB()).put('cloudSyncCursors', { id, ...cursor })
 }
@@ -458,7 +468,7 @@ export const loadSession = async (id: string): Promise<Session | undefined> =>
 export const saveSession = async (
   session: Session,
   files: StoredFile[] = [],
-  cursor?: { serverSequence: number; updatedAt: string },
+  cursor?: { serverSequence: number; updatedAt: string; fullSyncAt?: number },
   queueForCloudSync = false
 ): Promise<void> => {
   const summary = storedSummary(session)

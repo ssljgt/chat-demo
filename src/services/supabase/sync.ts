@@ -1,7 +1,11 @@
 import * as db from '../chat/db.js'
 
 import { supabase, isSupabaseConfigured } from './client.js'
-import { planBackfill, settleUploadStatus } from '../chat/syncPlan.js'
+import {
+  needsFullSnapshot,
+  planBackfill,
+  settleUploadStatus,
+} from '../chat/syncPlan.js'
 import { setSessionProgress } from './syncStatus.js'
 import type { Session, Message, SessionSummary } from '../chat/types.js'
 
@@ -527,6 +531,8 @@ export const loadCloudSessionSummaries = async (): Promise<SessionSummary[]> => 
 type CloudSyncCursor = {
   serverSequence: number
   updatedAt: string
+  /** 最近一次全量快照的时间；缺失时下次读全量 */
+  fullSyncAt?: number
 }
 
 type CloudSessionSnapshot = {
@@ -665,7 +671,9 @@ export const loadCloudSessionSnapshot = async (
 
   return {
     session: makeCloudSession(conversation, rows),
-    cursor: { serverSequence, updatedAt },
+    // 同一次读取同时算出游标，并把「刚做过全量」记下来，
+    // 之后的刷新才能放心只拉增量。
+    cursor: { serverSequence, updatedAt, fullSyncAt: Date.now() },
   }
 }
 
@@ -673,6 +681,27 @@ export const loadCloudSessionSnapshot = async (
 export const loadCloudSession = async (id: string): Promise<Session | null> => {
   const snapshot = await loadCloudSessionSnapshot(id)
   return snapshot?.session ?? null
+}
+
+/** 全量快照的最长间隔：即使一直有增量，也定期回补一次，兜住本地落盘缺失。 */
+const FULL_SNAPSHOT_INTERVAL = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * 刷新会话时按游标选择读取范围：
+ * 有可信游标就只拉新增与近期更新的消息，刷新不再整段重新下载；
+ * 没有游标、旧游标没做过全量、或距上次全量超过 7 天，才读一次全量。
+ *
+ * 调用方必须保证本地已存有该会话：增量结果只是变更集，不是完整历史。
+ */
+export const loadCloudSessionSince = async (
+  id: string,
+  cursor?: CloudSyncCursor
+): Promise<CloudSessionSnapshot | null> => {
+  if (needsFullSnapshot(cursor, Date.now(), FULL_SNAPSHOT_INTERVAL)) {
+    return loadCloudSessionSnapshot(id)
+  }
+
+  return loadCloudSessionDelta(id, cursor)
 }
 
 /**
@@ -714,7 +743,7 @@ export const loadCloudSessionDelta = async (
 
   return {
     session: makeCloudSession(conversation, rows),
-    cursor: { serverSequence, updatedAt },
+    cursor: { serverSequence, updatedAt, fullSyncAt: cursor.fullSyncAt },
   }
 }
 

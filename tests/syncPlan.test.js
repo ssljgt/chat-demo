@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { planBackfill, settleUploadStatus } from '../src/services/chat/syncPlan.ts'
+import {
+  needsFullSnapshot,
+  planBackfill,
+  settleUploadStatus,
+} from '../src/services/chat/syncPlan.ts'
 
 test('只上传云端缺失的消息，已在云端的记为已同步', () => {
   const plan = planBackfill(['a', 'b', 'c', 'd'], new Set(['a', 'c']))
@@ -35,4 +39,27 @@ test('中断残留的 pending / streaming 按已停止上传', () => {
   assert.equal(settleUploadStatus('done'), 'done')
   assert.equal(settleUploadStatus('error'), 'error')
   assert.equal(settleUploadStatus('stopped'), 'stopped')
+})
+
+test('没有游标时需要读一次全量', () => {
+  assert.equal(needsFullSnapshot(undefined, 1_000_000, 60_000), true)
+})
+
+test('旧版本游标没有全量时间，按需要全量处理', () => {
+  assert.equal(needsFullSnapshot({ serverSequence: 10 }, 1_000_000, 60_000), true)
+})
+
+test('刚做过全量时只拉增量', () => {
+  const now = 1_000_000
+  assert.equal(needsFullSnapshot({ serverSequence: 10, fullSyncAt: now - 1000 }, now, 60_000), false)
+})
+
+test('全量过期后重新读全量', () => {
+  const now = 1_000_000
+  assert.equal(needsFullSnapshot({ serverSequence: 10, fullSyncAt: now - 60_000 }, now, 60_000), true)
+  assert.equal(needsFullSnapshot({ serverSequence: 10, fullSyncAt: now - 59_000 }, now, 60_000), false)
+})
+
+test('全量时间异常时按需要全量处理', () => {
+  assert.equal(needsFullSnapshot({ serverSequence: 0, fullSyncAt: Number.NaN }, 1_000_000, 60_000), true)
 })
