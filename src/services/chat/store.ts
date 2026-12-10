@@ -48,6 +48,7 @@ import {
   finishCloudSync,
   reportCloudSyncProgress,
   resetCloudSync,
+  setCloudSyncContext,
 } from '../supabase/syncStatus.js'
 import { isSupabaseConfigured } from '../supabase/client.js'
 
@@ -473,23 +474,39 @@ export const backfillLocalSessions = (): Promise<void> => {
 
     try {
       const signIn = await checkCloudSignIn()
+      setCloudSyncContext({ signIn: signIn.state, email: signIn.email })
+
+      // 诊断信息先填好：手机打不开控制台，只能靠设置页看到这些数字。
+      const summaries = await db.loadSessionSummaries()
+      const pending = await db.loadAllMessageSyncQueue()
+      setCloudSyncContext({
+        localSessions: summaries.length,
+        pendingMessages: pending.length,
+      })
 
       // 未登录时上传只会全部失败，等登录成功后 refreshCloudSessions 会再触发。
-      if (signIn === 'signed-out') {
+      if (signIn.state === 'signed-out') {
         skipped = true
         resetCloudSync()
         return
       }
 
       // 断网时不逐个会话查询云端；保留队列的退避重试，网络恢复后由 online 事件重新补传。
-      if (signIn === 'offline') {
+      if (signIn.state === 'offline') {
         skipped = true
         resetCloudSync()
         await resumePendingMessageSync()
         return
       }
 
-      const summaries = await db.loadSessionSummaries()
+      try {
+        setCloudSyncContext({
+          cloudSessions: (await loadCloudSessionSummaries()).length,
+        })
+      } catch (error) {
+        console.error('Cloud session count failed:', error)
+      }
+
       // 最近的会话排在最前：手机被切到后台或页面被挂起时，新消息已经传完。
       const ordered = [...summaries].sort((a, b) => b.updatedAt - a.updatedAt)
       beginCloudSync(ordered.length)

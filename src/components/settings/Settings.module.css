@@ -440,3 +440,21 @@
   line-height: 18px;
   color: var(--dsw-alias-state-error-primary);
 }
+
+/* 云端同步的诊断信息：小号等宽字，便于在手机上读和长按选中 */
+.syncDetail {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all;
+  user-select: text;
+}
+
+.syncActions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+}

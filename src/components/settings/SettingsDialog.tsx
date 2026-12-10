@@ -34,6 +34,7 @@ import { Button } from '../base/Button.js'
 import { Modal } from '../base/Modal.js'
 import { Select } from '../base/Select.js'
 import { showToast } from '../base/toastState.js'
+import { copyText } from '../../utils/clipboard.js'
 import { ApiKeyConfirm, ApiKeyField, useApiKeyEditor } from './ApiKeyField.js'
 import { closeSettings, useSettingsDialog, type SettingsSection } from './settingsDialogState.js'
 import styles from './Settings.module.css'
@@ -245,39 +246,69 @@ const CloudAccountSetting = () => {
 }
 
 /**
- * 云端同步：展示本地记录补传进度，并提供手动触发。
- * 打开页面与登录成功后会自动补传，这里的按钮用于手动确认或重试。
+ * 云端同步：展示补传进度、登录状态与各类计数，并提供手动触发和「复制诊断」。
+ * 手机上开不了控制台，排障只能靠这里的文字，所以把关键数字直接显示出来。
  */
 const CloudSyncSetting = () => {
   const t = useTranslate()
   const status = useCloudSyncStatus()
   const running = status.phase === 'running'
 
-  let current: Status = null
-  if (running) {
-    current = {
-      key: 'cloudSyncRunning',
-      params: { done: status.completed, total: status.total },
-    }
-  } else if (status.phase === 'error') {
-    current = { key: 'cloudSyncFailed', params: { message: status.error }, error: true }
-  } else if (status.remaining > 0) {
-    current = { key: 'cloudSyncRetry', params: { count: status.remaining } }
-  } else if (status.phase === 'done' && status.uploaded > 0) {
-    current = { key: 'cloudSyncDone', params: { count: status.uploaded } }
-  } else if (status.phase === 'done') {
-    current = { key: 'cloudSyncUpToDate' }
-  }
+  const signInText =
+    status.signIn === 'signed-in'
+      ? t('cloudSyncSignedIn', { email: status.email || '-' })
+      : status.signIn === 'offline'
+        ? t('cloudSyncOffline')
+        : status.signIn === 'signed-out'
+          ? t('cloudSyncSignedOut')
+          : t('cloudSyncChecking')
+
+  const summary = running
+    ? t('cloudSyncRunning', { done: status.completed, total: status.total })
+    : status.phase === 'error'
+      ? t('cloudSyncFailed', { message: status.error })
+      : status.signIn === 'signed-out'
+        ? t('cloudSyncSignInRequired')
+        : status.remaining > 0
+          ? t('cloudSyncRetry', { count: status.remaining })
+          : status.phase === 'done' && status.uploaded > 0
+            ? t('cloudSyncDone', { count: status.uploaded })
+            : status.phase === 'done'
+              ? t('cloudSyncUpToDate')
+              : t('cloudSyncDescription')
+
+  const diagnostics = [
+    'chat-demo 同步诊断',
+    `时间：${new Date().toISOString()}`,
+    `登录：${signInText}`,
+    `本地会话：${status.localSessions}`,
+    `待传消息：${status.pendingMessages}`,
+    `云端会话：${status.cloudSessions}`,
+    `本次上传：${status.uploaded} 条，剩余：${status.remaining} 条`,
+    `阶段：${status.phase}`,
+    `错误：${status.error || '无'}`,
+    `地址：${window.location.href}`,
+    `UA：${navigator.userAgent}`,
+  ].join('\n')
 
   return (
-    <SettingCell
-      label={t('cloudSyncLabel')}
-      description={t('cloudSyncDescription')}
-      status={current}
-      action={
+    <div className={clsx(styles.cell, styles.row)}>
+      <div className={styles.text}>
+        <div className={styles.label}>{t('cloudSyncLabel')}</div>
+        <div className={status.phase === 'error' ? styles.error : styles.description}>{summary}</div>
+        <div className={styles.syncDetail}>
+          {signInText} ·{' '}
+          {t('cloudSyncCounts', {
+            local: status.localSessions,
+            pending: status.pendingMessages,
+            cloud: status.cloudSessions,
+          })}
+        </div>
+      </div>
+      <div className={styles.syncActions}>
         <Button
           variant="outlined"
-          size="m"
+          size="s"
           className={styles.cellButton}
           disabled={running}
           onClick={() => {
@@ -286,8 +317,20 @@ const CloudSyncSetting = () => {
         >
           {t('cloudSyncNow')}
         </Button>
-      }
-    />
+        <Button
+          variant="outlined"
+          size="s"
+          className={styles.cellButton}
+          onClick={() => {
+            void copyText(diagnostics).then((copied) => {
+              showToast({ key: copied ? 'cloudSyncCopied' : 'cloudSyncCopyFailed' })
+            })
+          }}
+        >
+          {t('cloudSyncCopy')}
+        </Button>
+      </div>
+    </div>
   )
 }
 

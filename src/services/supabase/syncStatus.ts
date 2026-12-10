@@ -3,9 +3,13 @@ import { create } from 'zustand'
 /** 补传任务当前阶段；error 表示有会话上传失败，任务仍留在本地队列里可重试。 */
 export type CloudSyncPhase = 'idle' | 'running' | 'done' | 'error'
 
+/** 云端登录状态；offline 表示请求没完成（断网/超时），不能当成未登录。 */
+export type CloudSyncSignIn = 'unknown' | 'signed-in' | 'signed-out' | 'offline'
+
 /**
  * 本地记录补传云端的状态，只用于界面展示。
  * 真正的队列与重试在 IndexedDB 与 sync.ts 里，刷新页面不会丢。
+ * 手机上无法打开控制台，所以这里同时保留登录状态与各计数，供设置页展示和复制。
  */
 export const useCloudSyncStatus = create(() => ({
   phase: 'idle' as CloudSyncPhase,
@@ -20,7 +24,22 @@ export const useCloudSyncStatus = create(() => ({
   /** 最近一次失败原因（只保留第一条，避免刷屏） */
   error: '',
   finishedAt: 0,
+
+  /** 以下为诊断用的上下文 */
+  signIn: 'unknown' as CloudSyncSignIn,
+  email: '',
+  localSessions: 0,
+  pendingMessages: 0,
+  cloudSessions: 0,
 }))
+
+export const setCloudSyncContext = (patch: {
+  signIn?: CloudSyncSignIn
+  email?: string
+  localSessions?: number
+  pendingMessages?: number
+  cloudSessions?: number
+}) => useCloudSyncStatus.setState(patch)
 
 export const beginCloudSync = (total: number) =>
   useCloudSyncStatus.setState({

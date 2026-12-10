@@ -81,20 +81,25 @@ const ChatApp = () => {
     let active = true
     let initialized = false
 
+    // 回到页面时重新合并云端会话列表：另一台设备刚补传的会话要能出现在列表里，
+    // 不能只刷新当前打开的会话。30 秒内重复触发会被忽略，避免频繁请求。
+    let lastRefreshAt = 0
     const refreshCloud = () => {
       if (
         !active ||
         !initialized ||
         document.visibilityState !== 'visible'
       ) return
+      if (Date.now() - lastRefreshAt < 30_000) return
+      lastRefreshAt = Date.now()
 
       void import('../services/chat/store.js')
-        .then(({ refreshActiveCloudSession }) => {
+        .then(({ refreshCloudSessions }) => {
           if (!active) return
-          return refreshActiveCloudSession()
+          return refreshCloudSessions()
         })
         .catch((error) => {
-          console.error('Refresh active cloud session failed:', error)
+          console.error('Refresh cloud sessions failed:', error)
         })
     }
 

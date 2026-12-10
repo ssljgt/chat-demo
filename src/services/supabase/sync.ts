@@ -709,14 +709,23 @@ export const loadCloudMessageIds = async (
 /** 云端登录状态；offline 表示请求没能完成（断网/超时），不能当成未登录。 */
 export type CloudSignInState = 'signed-in' | 'signed-out' | 'offline'
 
-export const checkCloudSignIn = async (): Promise<CloudSignInState> => {
-  if (!isSupabaseConfigured) {return 'signed-out'}
+export type CloudSignIn = {
+  state: CloudSignInState
+  /** 已登录时的邮箱，用于设置页的诊断信息 */
+  email: string
+}
+
+export const checkCloudSignIn = async (): Promise<CloudSignIn> => {
+  if (!isSupabaseConfigured) {return { state: 'signed-out', email: '' }}
 
   try {
     const { data, error } = await supabase.auth.getUser()
 
     if (!error) {
-      return data.user ? 'signed-in' : 'signed-out'
+      return {
+        state: data.user ? 'signed-in' : 'signed-out',
+        email: data.user?.email ?? '',
+      }
     }
 
     // auth-js 把网络失败包装成 AuthRetryableFetchError；令牌过期等才算未登录。
@@ -724,9 +733,9 @@ export const checkCloudSignIn = async (): Promise<CloudSignInState> => {
       (error as { name?: string }).name === 'AuthRetryableFetchError' ||
       (error as { status?: number }).status === 0
 
-    return retryable ? 'offline' : 'signed-out'
+    return { state: retryable ? 'offline' : 'signed-out', email: '' }
   } catch {
-    return 'offline'
+    return { state: 'offline', email: '' }
   }
 }
 
