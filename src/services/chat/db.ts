@@ -2,7 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 16
+const DB_VERSION = 17
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
 export type StoredFile = {
@@ -60,6 +60,20 @@ interface ChatDB extends DBSchema {
     }
     indexes: { conversationId: string }
   }
+  /**
+   * 已确认写入云端的消息。启动补传时据此跳过已上传消息，
+   * 避免每次刷新页面都把全部历史重新 upsert 一遍（手机上尤其致命）。
+   */
+  messageSyncState: {
+    key: string
+    value: {
+      id: string
+      messageId: string
+      conversationId: string
+      syncedAt: number
+    }
+    indexes: { conversationId: string }
+  }
 }
 
 let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
@@ -107,6 +121,12 @@ const getDB = () =>
         : db.createObjectStore('messageSyncQueue', { keyPath: 'id' })
       if (!messageSyncQueue.indexNames.contains('conversationId')) {
         messageSyncQueue.createIndex('conversationId', 'conversationId')
+      }
+      const messageSyncState = db.objectStoreNames.contains('messageSyncState')
+        ? tx.objectStore('messageSyncState')
+        : db.createObjectStore('messageSyncState', { keyPath: 'id' })
+      if (!messageSyncState.indexNames.contains('conversationId')) {
+        messageSyncState.createIndex('conversationId', 'conversationId')
       }
       const summaries = db.objectStoreNames.contains('sessionSummaries')
         ? tx.objectStore('sessionSummaries')
@@ -246,12 +266,24 @@ export const loadAllMessageSyncQueue = async (): Promise<MessageSyncQueueItem[]>
     .sort((a, b) => a.order - b.order || a.updatedAt - b.updatedAt)
 }
 
-/** 启动恢复：旧版本已有的本地消息逐条补入队列，不覆盖已有任务版本。 */
+/**
+ * 启动恢复：旧版本已有的本地消息逐条补入队列，不覆盖已有任务版本。
+ * 已确认上传过的消息（messageSyncState 中存在）不再入队，避免每次启动重传全部历史；
+ * 内容变化由 saveSession 的差异检测入队，不依赖这里兜底。
+ */
 export const ensureSessionMessagesQueued = async (
   session: Session
 ): Promise<void> => {
-  const tx = (await getDB()).transaction('messageSyncQueue', 'readwrite')
+  const tx = (await getDB()).transaction(
+    ['messageSyncQueue', 'messageSyncState'],
+    'readwrite'
+  )
   const store = tx.objectStore('messageSyncQueue')
+  const syncedIds = new Set(
+    (
+      await tx.objectStore('messageSyncState').index('conversationId').getAll(session.id)
+    ).map((item) => item.messageId)
+  )
   await Promise.all([
     (async () => {
       try {
@@ -273,6 +305,9 @@ export const ensureSessionMessagesQueued = async (
             }
           }
 
+          // 已在云端的消息无需重复入队；待改动的消息由 saveSession 负责入队。
+          if (!current && syncedIds.has(message.id)) {continue}
+
           if (!current) {
             await store.put({
               id: key,
@@ -283,6 +318,72 @@ export const ensureSessionMessagesQueued = async (
               updatedAt: Date.now(),
             })
           }
+        }
+      } catch (error) {
+        abortTransaction(tx)
+        throw error
+      }
+    })(),
+    tx.done,
+  ])
+}
+
+/** 云端已确认的消息 ID；补传前读取，用于跳过已在云端的消息。 */
+export const loadSyncedMessageIds = async (
+  conversationId: string
+): Promise<Set<string>> =>
+  new Set(
+    (
+      await (await getDB()).getAllFromIndex(
+        'messageSyncState',
+        'conversationId',
+        conversationId
+      )
+    ).map((item) => item.messageId)
+  )
+
+/** 记录一批已确认写入云端的消息，供后续启动跳过重复上传。 */
+export const markMessagesSynced = async (
+  conversationId: string,
+  messageIds: readonly string[]
+): Promise<void> => {
+  if (messageIds.length === 0) {return}
+
+  const tx = (await getDB()).transaction('messageSyncState', 'readwrite')
+  const store = tx.objectStore('messageSyncState')
+  const syncedAt = Date.now()
+  await Promise.all([
+    (async () => {
+      try {
+        for (const messageId of messageIds) {
+          await store.put({
+            id: messageQueueKey(conversationId, messageId),
+            messageId,
+            conversationId,
+            syncedAt,
+          })
+        }
+      } catch (error) {
+        abortTransaction(tx)
+        throw error
+      }
+    })(),
+    tx.done,
+  ])
+}
+
+/** 会话已不存在时清理遗留上传任务，避免每次启动重复读取孤儿任务。 */
+export const clearMessageSyncQueue = async (
+  conversationId: string
+): Promise<void> => {
+  const tx = (await getDB()).transaction('messageSyncQueue', 'readwrite')
+  const store = tx.objectStore('messageSyncQueue')
+  const keys = await store.index('conversationId').getAllKeys(conversationId)
+  await Promise.all([
+    (async () => {
+      try {
+        for (const key of keys) {
+          await store.delete(key)
         }
       } catch (error) {
         abortTransaction(tx)
@@ -414,7 +515,15 @@ export const renameSession = async (id: string, title: string): Promise<void> =>
 /** 删除会话，仅清理已无会话引用的本地原件；远端文件不删。 */
 export const deleteSession = async (sessionId: string): Promise<void> => {
   const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'files', 'cloudSyncCursors', 'cloudSyncQueue', 'messageSyncQueue'],
+    [
+      'sessions',
+      'sessionSummaries',
+      'files',
+      'cloudSyncCursors',
+      'cloudSyncQueue',
+      'messageSyncQueue',
+      'messageSyncState',
+    ],
     'readwrite'
   )
   await Promise.all([
@@ -431,6 +540,12 @@ export const deleteSession = async (sessionId: string): Promise<void> => {
           .getAllKeys(sessionId)
         for (const messageId of pendingMessageIds) {
           await tx.objectStore('messageSyncQueue').delete(messageId)
+        }
+        const syncedKeys = await tx.objectStore('messageSyncState')
+          .index('conversationId')
+          .getAllKeys(sessionId)
+        for (const key of syncedKeys) {
+          await tx.objectStore('messageSyncState').delete(key)
         }
         for (const id of summary?.fileIds ?? []) {
           if ((await summaries.index('fileIds').count(id)) === 0) {
@@ -509,7 +624,16 @@ export const updateStagingFileTypes = async (types: ReadonlyMap<string, string>)
 export const commitStaging = async (): Promise<SessionSummary[]> => {
   const summaries: SessionSummary[] = []
   const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'cloudSyncCursors', 'messageSyncQueue'],
+    [
+      'sessions',
+      'sessionSummaries',
+      'files',
+      'sessionsStaging',
+      'filesStaging',
+      'cloudSyncCursors',
+      'messageSyncQueue',
+      'messageSyncState',
+    ],
     'readwrite'
   )
   const move = async (from: 'sessionsStaging' | 'filesStaging', to: 'sessions' | 'files') => {
@@ -520,6 +644,8 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
         await tx.objectStore('sessionSummaries').clear()
         await tx.objectStore('cloudSyncCursors').clear()
         await tx.objectStore('messageSyncQueue').clear()
+        // 导入的数据是全新的本地记录，之前的上传记录不再适用。
+        await tx.objectStore('messageSyncState').clear()
       }
       for (
         let cursor = await tx.objectStore(from).openCursor();
