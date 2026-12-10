@@ -115,6 +115,7 @@ export const en = {
     'Chats upload automatically. Messages that only exist on this device are re-sent when the app opens or after sign-in.',
   cloudSyncNow: 'Upload local chats',
   cloudSyncRunning: 'Uploading chat {done}/{total}…',
+  cloudSyncRunningMessages: 'Uploading messages {uploaded}/{total} (chat {done}/{all})',
   cloudSyncDone: 'Re-sent {count} messages',
   cloudSyncUpToDate: 'All local chats are already in the cloud',
   cloudSyncRetry: '{count} messages still pending; retrying automatically',

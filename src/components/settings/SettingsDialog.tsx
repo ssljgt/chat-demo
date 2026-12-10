@@ -264,7 +264,14 @@ const CloudSyncSetting = () => {
           : t('cloudSyncChecking')
 
   const summary = running
-    ? t('cloudSyncRunning', { done: status.completed, total: status.total })
+    ? status.sessionTotal > 0
+      ? t('cloudSyncRunningMessages', {
+          uploaded: status.sessionUploaded,
+          total: status.sessionTotal,
+          done: status.completed,
+          all: status.total,
+        })
+      : t('cloudSyncRunning', { done: status.completed, total: status.total })
     : status.phase === 'error'
       ? t('cloudSyncFailed', { message: status.error })
       : status.signIn === 'signed-out'

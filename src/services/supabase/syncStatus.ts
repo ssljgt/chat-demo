@@ -31,7 +31,14 @@ export const useCloudSyncStatus = create(() => ({
   localSessions: 0,
   pendingMessages: 0,
   cloudSessions: 0,
+  /** 当前会话已上传 / 待上传的消息条数，0 表示不在逐条上传 */
+  sessionUploaded: 0,
+  sessionTotal: 0,
 }))
+
+/** 上传过程中按批更新消息级进度，避免长会话看着像卡死在「0/7」。 */
+export const setSessionProgress = (uploaded: number, total: number) =>
+  useCloudSyncStatus.setState({ sessionUploaded: uploaded, sessionTotal: total })
 
 export const setCloudSyncContext = (patch: {
   signIn?: CloudSyncSignIn
@@ -50,6 +57,8 @@ export const beginCloudSync = (total: number) =>
     remaining: 0,
     error: '',
     finishedAt: 0,
+    sessionUploaded: 0,
+    sessionTotal: 0,
   })
 
 /** 未登录或没有可补传内容时回到初始状态，界面只显示说明文字。 */
@@ -62,6 +71,8 @@ export const resetCloudSync = () =>
     remaining: 0,
     error: '',
     finishedAt: 0,
+    sessionUploaded: 0,
+    sessionTotal: 0,
   })
 
 /** 每处理完一个会话累加一次，供界面显示进度。 */
@@ -82,4 +93,6 @@ export const finishCloudSync = (error: string) =>
     completed: state.total,
     error,
     finishedAt: Date.now(),
+    sessionUploaded: 0,
+    sessionTotal: 0,
   }))

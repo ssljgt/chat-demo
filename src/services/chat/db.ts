@@ -418,6 +418,37 @@ export const clearMessageSyncPending = async (
   return cleared
 }
 
+/**
+ * 批量清除已确认上传的任务；逐条比对 revision，
+ * 上传期间消息又改过（revision 变大）的任务保留，下一轮重传最新内容。
+ */
+export const clearMessageSyncPendingBatch = async (
+  conversationId: string,
+  entries: readonly { messageId: string; revision: number }[]
+): Promise<void> => {
+  if (entries.length === 0) {return}
+
+  const tx = (await getDB()).transaction('messageSyncQueue', 'readwrite')
+  const store = tx.objectStore('messageSyncQueue')
+  await Promise.all([
+    (async () => {
+      try {
+        for (const entry of entries) {
+          const id = messageQueueKey(conversationId, entry.messageId)
+          const current = await store.get(id)
+          if (current && current.revision === entry.revision) {
+            await store.delete(current.id)
+          }
+        }
+      } catch (error) {
+        abortTransaction(tx)
+        throw error
+      }
+    })(),
+    tx.done,
+  ])
+}
+
 export const loadSessionSummaries = async (): Promise<SessionSummary[]> =>
   (await (await getDB()).getAll('sessionSummaries')).map(toSessionSummary)
 

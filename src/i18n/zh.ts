@@ -109,6 +109,7 @@ export const zh = {
   cloudSyncDescription: '聊天记录会自动上传；只存在本地、云端缺失的消息会在打开页面或登录后自动补传。',
   cloudSyncNow: '上传本地记录',
   cloudSyncRunning: '正在上传 {done}/{total} 个会话…',
+  cloudSyncRunningMessages: '正在上传 {uploaded}/{total} 条消息（第 {done}/{all} 个会话）',
   cloudSyncDone: '已补传 {count} 条消息',
   cloudSyncUpToDate: '本地记录已全部在云端',
   cloudSyncRetry: '还有 {count} 条消息未上传，稍后自动重试',

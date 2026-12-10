@@ -2,6 +2,7 @@ import * as db from '../chat/db.js'
 
 import { supabase, isSupabaseConfigured } from './client.js'
 import { planBackfill, settleUploadStatus } from '../chat/syncPlan.js'
+import { setSessionProgress } from './syncStatus.js'
 import type { Session, Message, SessionSummary } from '../chat/types.js'
 
 /** 同步状态 */
@@ -57,6 +58,45 @@ const writeSyncDiagnostic = async (
 
 /** 流式回复期间的同步间隔 */
 const STREAM_SYNC_INTERVAL = 10_000
+
+/** 每次批量上传的消息条数与请求体上限：长会话（几千条）逐条 upsert 会退化成 O(N²)。 */
+const UPLOAD_BATCH_SIZE = 25
+const UPLOAD_BATCH_MAX_CHARS = 2_000_000
+
+/**
+ * 批量 upsert；整批失败时逐条重试，把单条坏消息隔离出来，
+ * 已经写入的照样返回，失败项留在队列里等退避重试。
+ */
+const uploadMessageRows = async (
+  rows: Record<string, unknown>[]
+): Promise<{ confirmed: string[]; error: unknown }> => {
+  try {
+    const { data, error } = await supabase
+      .from('messages')
+      .upsert(rows as never, { onConflict: 'id' })
+      .select('id')
+
+    if (error) {throw error}
+
+    return {
+      confirmed: ((data ?? []) as { id: string }[]).map((row) => String(row.id)),
+      error: null,
+    }
+  } catch (error) {
+    if (rows.length === 1) {return { confirmed: [], error }}
+
+    const confirmed: string[] = []
+    let firstError: unknown = null
+
+    for (const row of rows) {
+      const single = await uploadMessageRows([row])
+      confirmed.push(...single.confirmed)
+      firstError ??= single.error
+    }
+
+    return { confirmed, error: firstError }
+  }
+}
 
 /**
  * 将本地消息转换为数据库记录。
@@ -171,6 +211,10 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
   if (existingTask) {return existingTask}
 
   const task = (async () => {
+    // 本轮排空的按消息进度，供设置页显示「正在上传 x/y 条消息」。
+    let drainTotal = 0
+    let drained = 0
+
     try {
       while (!pausedSessions.has(sessionId)) {
         const session = await db.loadSession(sessionId)
@@ -182,7 +226,8 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
           return
         }
 
-        await syncConversation(session)
+        // 会话元数据只需要在一轮排空开始时写一次，长会话不必每批都 upsert。
+        if (drained === 0) {await syncConversation(session)}
 
         const pending = await db.loadMessageSyncQueue(sessionId)
 
@@ -192,6 +237,8 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
           lastSyncAt.set(sessionId, Date.now())
           return
         }
+
+        if (drainTotal === 0) {drainTotal = pending.length}
 
         // 流式生成时节流，但任务始终留在 IndexedDB。
         if (liveStreams.has(sessionId)) {
@@ -212,52 +259,76 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
           }
         }
 
-        // 每轮只处理队列首项，绝不跳过失败消息。
-        const item = pending[0]
-        const latestSession = await db.loadSession(sessionId)
-        const message = latestSession?.messages.find(
-          (candidate) => candidate.id === item.messageId
-        )
+        // 一次取一批消息：整段会话只读一次，队列也只读一次。
+        // 逐条处理时每条都要重读整段会话、整条队列，长会话会卡到无法完成。
+        const liveStream = liveStreams.has(sessionId)
+        const byId = new Map(session.messages.map((message) => [message.id, message]))
+        const batchItems: Array<{ messageId: string; revision: number; message: Message }> = []
+        const rows: Record<string, unknown>[] = []
+        let batchChars = 0
 
-        // 本地消息已不存在时，清除其孤立任务。
-        if (!message) {
-          await db.clearMessageSyncPending(
+        for (const item of pending) {
+          if (batchItems.length >= UPLOAD_BATCH_SIZE || batchChars >= UPLOAD_BATCH_MAX_CHARS) {
+            break
+          }
+
+          const message = byId.get(item.messageId)
+
+          // 本地消息已不存在时，清除其孤立任务。
+          if (!message) {
+            await db.clearMessageSyncPending(sessionId, item.messageId, item.revision)
+            continue
+          }
+
+          const row = {
+            ...getMessagePayload(message, liveStream),
+            conversation_id: sessionId,
+          }
+
+          batchItems.push({
+            messageId: item.messageId,
+            revision: item.revision,
+            message,
+          })
+          rows.push(row)
+          batchChars += JSON.stringify(row).length
+        }
+
+        if (rows.length === 0) {continue}
+
+        const { confirmed, error: batchError } = await uploadMessageRows(rows)
+        const confirmedIds = new Set(confirmed)
+        const uploaded = batchItems.filter((item) => confirmedIds.has(item.message.id))
+
+        if (uploaded.length > 0) {
+          // 先记下已上传，再清任务：中途失败时任务仍在队列里，下次会重传（upsert 幂等）。
+          await db.markMessagesSynced(
             sessionId,
-            item.messageId,
-            item.revision
+            uploaded.map((item) => item.messageId)
           )
-          continue
+          // revision 不一致说明上传期间消息又变了，任务保留，下一轮重传最新内容。
+          await db.clearMessageSyncPendingBatch(
+            sessionId,
+            uploaded.map((item) => ({ messageId: item.messageId, revision: item.revision }))
+          )
+          lastSyncAt.set(sessionId, Date.now())
+          drained += uploaded.length
+          setSessionProgress(drained, drainTotal)
         }
 
-        const row = {
-          ...getMessagePayload(message, liveStreams.has(sessionId)),
-          conversation_id: sessionId,
+        // 失败项仍在队列里，交给退避重试，绝不跳过。
+        if (batchError) {throw batchError}
+
+        const unconfirmed = batchItems.length - uploaded.length
+        if (unconfirmed > 0) {
+          throw new Error(
+            `云端未确认消息写入：${batchItems
+              .filter((item) => !confirmedIds.has(item.message.id))
+              .slice(0, 3)
+              .map((item) => item.messageId)
+              .join(', ')}`
+          )
         }
-
-        const { data, error } = await supabase
-          .from('messages')
-          .upsert(row as never, { onConflict: 'id' })
-          .select('id')
-          .single()
-
-        if (error) {throw error}
-        if (data?.id !== message.id) {
-          throw new Error(`云端未确认消息写入：${message.id}`)
-        }
-
-        // 先记下已上传，再清任务：中途失败时任务仍在队列里，下次会重传（upsert 幂等）。
-        await db.markMessagesSynced(sessionId, [item.messageId])
-
-        // 服务端确认返回对应消息 ID 后，才尝试清除任务。
-        // 若上传期间消息再次变化，revision 不匹配，任务会保留并优先重传。
-        const cleared = await db.clearMessageSyncPending(
-          sessionId,
-          item.messageId,
-          item.revision
-        )
-        lastSyncAt.set(sessionId, Date.now())
-
-        if (!cleared) {continue}
 
         retryAttempts.delete(sessionId)
       }
