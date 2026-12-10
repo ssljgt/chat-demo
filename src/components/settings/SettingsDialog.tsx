@@ -17,7 +17,8 @@ import {
   importHistory,
 } from '../../services/chat/backup.js'
 import { useIsMobile } from '../../app/viewport.js'
-import { useChatStore } from '../../services/chat/store.js'
+import { useChatStore, backfillLocalSessions } from '../../services/chat/store.js'
+import { useCloudSyncStatus } from '../../services/supabase/syncStatus.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
 import {
   isChineseBrowser,
@@ -244,6 +245,53 @@ const CloudAccountSetting = () => {
 }
 
 /**
+ * 云端同步：展示本地记录补传进度，并提供手动触发。
+ * 打开页面与登录成功后会自动补传，这里的按钮用于手动确认或重试。
+ */
+const CloudSyncSetting = () => {
+  const t = useTranslate()
+  const status = useCloudSyncStatus()
+  const running = status.phase === 'running'
+
+  let current: Status = null
+  if (running) {
+    current = {
+      key: 'cloudSyncRunning',
+      params: { done: status.completed, total: status.total },
+    }
+  } else if (status.phase === 'error') {
+    current = { key: 'cloudSyncFailed', params: { message: status.error }, error: true }
+  } else if (status.remaining > 0) {
+    current = { key: 'cloudSyncRetry', params: { count: status.remaining } }
+  } else if (status.phase === 'done' && status.uploaded > 0) {
+    current = { key: 'cloudSyncDone', params: { count: status.uploaded } }
+  } else if (status.phase === 'done') {
+    current = { key: 'cloudSyncUpToDate' }
+  }
+
+  return (
+    <SettingCell
+      label={t('cloudSyncLabel')}
+      description={t('cloudSyncDescription')}
+      status={current}
+      action={
+        <Button
+          variant="outlined"
+          size="m"
+          className={styles.cellButton}
+          disabled={running}
+          onClick={() => {
+            void backfillLocalSessions()
+          }}
+        >
+          {t('cloudSyncNow')}
+        </Button>
+      }
+    />
+  )
+}
+
+/**
  * 设置弹窗：分「通用设置」（主题、语言、朗读音色、位置）与「数据管理」（API Key、导入、导出、删除）。
  * 桌面端为居中弹窗、左侧导航；移动端为底部弹层、导航横排在内容上方
  */
@@ -312,6 +360,7 @@ const SettingsContent = () => {
           ) : (
             <>
               <CloudAccountSetting />
+              <CloudSyncSetting />
               <ApiKeyField editor={apiKeyEditor} />
               <ImportHistory historyImport={historyImport} disabled={historyBusy} />
               <ExportHistory disabled={historyBusy} />

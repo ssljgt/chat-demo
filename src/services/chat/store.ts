@@ -34,12 +34,21 @@ import {
   type UserMessage,
 } from './types.js'
 import {
+  backfillSession,
+  checkCloudSignIn,
   pauseSessionSync,
+  setSessionStreaming,
   syncSession,
   loadCloudSessionSummaries,
   loadCloudSessionSnapshot,
   loadCloudSessionFiles,
   resumePendingMessageSync } from '../supabase/sync.js'
+import {
+  beginCloudSync,
+  finishCloudSync,
+  reportCloudSyncProgress,
+  resetCloudSync,
+} from '../supabase/syncStatus.js'
 import { isSupabaseConfigured } from '../supabase/client.js'
 
 /** deepseek-flash 同时支持深度思考与图片输入 */
@@ -390,11 +399,17 @@ export const bindChatPersistence = () => {
       save()
     }
   }
+  // 手机断网时补传会跳过，恢复网络后立刻重试一次。
+  const onOnline = () => {
+    void backfillLocalSessions()
+  }
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('pagehide', save)
+  window.addEventListener('online', onOnline)
   return () => {
     document.removeEventListener('visibilitychange', onVisibilityChange)
     window.removeEventListener('pagehide', save)
+    window.removeEventListener('online', onOnline)
   }
 }
 
@@ -433,48 +448,110 @@ const settleInterrupted = (session: Session): Session => {
   }
 }
 
+/** 正在运行的补传任务；同一时间只跑一个，避免重复查询云端。 */
+let backfillTask: Promise<void> | null = null
+
 /**
- * 启动后补传本地会话，弥补页面关闭或刷新时尚未完成的云端同步。
- * 只扫描 IndexedDB 中的本地会话，不处理云端独有会话。
+ * 把本地会话补传云端：最近的会话优先，逐个对比云端已有的消息 ID，
+ * 只上传真正缺失（或上次没传完）的消息，已在云端的只记为已同步。
+ *
+ * 这是「消息只存在手机本地 IndexedDB」的恢复入口：启动、登录成功、
+ * 以及设置里的「立即上传本地记录」都走这里，刷新页面不会丢进度。
  */
-const syncLocalSessions = async (
-  summaries: SessionSummary[],
-  epoch: number,
-): Promise<void> => {
-  if (!isSupabaseConfigured) return
+export const backfillLocalSessions = (): Promise<void> => {
+  if (!isSupabaseConfigured) {
+    return Promise.resolve()
+  }
+  if (backfillTask) {
+    return backfillTask
+  }
 
-  for (const summary of summaries) {
-    if (
-      epoch !== historyEpoch ||
-      get().importingHistory
-    ) return
-
-    const id = summary.id
-
-    if (
-      deletingSessions.has(id) ||
-      unsavedSessions.has(id) ||
-      getStreamController(id)
-    ) continue
+  const epoch = historyEpoch
+  backfillTask = (async () => {
+    let skipped = false
+    let firstError = ''
 
     try {
-      const session = getSession(id) ?? await db.loadSession(id)
+      const signIn = await checkCloudSignIn()
 
-      if (
-        !session ||
-        epoch !== historyEpoch ||
-        get().importingHistory ||
-        deletingSessions.has(id) ||
-        unsavedSessions.has(id) ||
-        getStreamController(id)
-      ) continue
+      // 未登录时上传只会全部失败，等登录成功后 refreshCloudSessions 会再触发。
+      if (signIn === 'signed-out') {
+        skipped = true
+        resetCloudSync()
+        return
+      }
 
-      await syncSession(session)
+      // 断网时不逐个会话查询云端；保留队列的退避重试，网络恢复后由 online 事件重新补传。
+      if (signIn === 'offline') {
+        skipped = true
+        resetCloudSync()
+        await resumePendingMessageSync()
+        return
+      }
+
+      const summaries = await db.loadSessionSummaries()
+      // 最近的会话排在最前：手机被切到后台或页面被挂起时，新消息已经传完。
+      const ordered = [...summaries].sort((a, b) => b.updatedAt - a.updatedAt)
+      beginCloudSync(ordered.length)
+
+      for (const summary of ordered) {
+        if (epoch !== historyEpoch || get().importingHistory) {
+          skipped = true
+          return
+        }
+
+        const id = summary.id
+        const busy = () =>
+          deletingSessions.has(id) ||
+          unsavedSessions.has(id) ||
+          Boolean(getStreamController(id))
+
+        let sessionUploaded = 0
+        let sessionRemaining = 0
+
+        if (!busy()) {
+          try {
+            const session = getSession(id) ?? (await db.loadSession(id))
+
+            if (session && !busy() && epoch === historyEpoch && !get().importingHistory) {
+              const outcome = await backfillSession(session)
+              sessionUploaded = outcome.uploaded
+              sessionRemaining = outcome.remaining
+            }
+          } catch (error) {
+            // 单个会话失败不影响其他会话；失败的消息仍留在本地队列里等待重试。
+            firstError ||= error instanceof Error ? error.message : String(error)
+            console.error(`Cloud backfill failed (${id}):`, error)
+          }
+        }
+
+        reportCloudSyncProgress({
+          completed: 1,
+          uploaded: sessionUploaded,
+          remaining: sessionRemaining,
+        })
+      }
+
+      // 顺带清理没有对应本地会话的遗留上传任务。
+      await resumePendingMessageSync()
     } catch (error) {
-      // 单个会话失败不影响其他会话；syncSession 自身负责失败重试。
-      console.error(`Startup cloud sync failed (${id}):`, error)
+      firstError ||= error instanceof Error ? error.message : String(error)
+      console.error('Cloud backfill failed:', error)
+    } finally {
+      if (skipped) {
+        // 未登录或中途放弃：不留下「正在上传」的假状态。
+        resetCloudSync()
+      } else {
+        finishCloudSync(firstError)
+      }
+      backfillTask = null
+      if (firstError) {
+        console.error('Cloud backfill finished with errors:', firstError)
+      }
     }
-  }
+  })()
+
+  return backfillTask
 }
 
 export const initChat = (): Promise<void> => {
@@ -511,11 +588,8 @@ export const initChat = (): Promise<void> => {
 
       if (epoch === historyEpoch) {
         set({ ready: true, sessions: sortSessions(summaries) })
-        // 后台补传本地会话，不阻塞聊天界面启动。
-        void syncLocalSessions(localSummaries, epoch)
-        void resumePendingMessageSync().catch((error: unknown) => {
-          console.error('Pending message queue recovery failed:', error)
-        })
+        // 后台补传本地会话（最近的优先），不阻塞聊天界面启动。
+        void backfillLocalSessions()
       }
     } catch (error) {
       if (epoch === historyEpoch) {
@@ -557,8 +631,8 @@ export const refreshCloudSessions = async (): Promise<void> => {
       await refreshCloudSession(activeId)
     }
 
-    // 登录成功后恢复启动时因未登录而滞留的本地消息上传任务。
-    await resumePendingMessageSync()
+    // 登录成功后先补传本地独有的记录，再恢复未完成的上传任务。
+    void backfillLocalSessions()
   } catch (error) {
     console.error('Cloud session refresh failed:', error)
   }
@@ -589,6 +663,11 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
         }
         const cloudFiles = await loadCloudSessionFiles(snapshot.session)
         await db.saveSession(snapshot.session, cloudFiles, snapshot.cursor)
+        // 这批消息本来就在云端，标记后再落盘，避免随后的 persist 重传整段历史。
+        await db.markMessagesSynced(
+          id,
+          snapshot.session.messages.map((message) => message.id)
+        )
         stored = snapshot.session
       }
 
@@ -889,6 +968,28 @@ export const refreshCloudSession = async (id: string): Promise<void> => {
         // 先保存会话和本轮附件，再推进游标；保存失败时下次会重读本轮数据。
         await db.saveSession(session, cloudFiles, snapshot.cursor)
 
+        // 与云端一致的消息直接记为已同步，避免把整段历史重新上传；
+        // 本地独有消息、以及本轮被 settle 改过状态的消息不标记，交给补传。
+        // 判据取自云端快照：settleInterrupted 之后本地的状态已经变成 stopped。
+        const staleStatusIds = new Set(
+          snapshot.session.messages
+            .filter(
+              (message) =>
+                message.role === 'assistant' &&
+                (message.status === 'pending' || message.status === 'streaming')
+            )
+            .map((message) => message.id)
+        )
+        await db.markMessagesSynced(
+          id,
+          snapshot.session.messages
+            .map((message) => message.id)
+            .filter((messageId) => !staleStatusIds.has(messageId))
+        )
+        void syncSession(session).catch((error: unknown) => {
+          console.error('Cloud sync after refresh failed:', error)
+        })
+
         if (epoch !== historyEpoch || get().importingHistory) return
 
         const latestVersion = sessionSaveRequestedVersions.get(id) ?? 0
@@ -967,7 +1068,12 @@ export const renameSession = (id: string, title: string) => {
         session.id === id ? { ...session, title } : session
       ),
     }))
-    void db.renameSession(id, title).catch(db.reportStorageError('rename session'))
+    void db
+      .renameSession(id, title)
+      // 未打开的会话没有 persist 流程，重命名后单独把元数据同步到云端。
+      .then(() => db.loadSession(id))
+      .then((session) => (session ? syncSession(session) : undefined))
+      .catch(db.reportStorageError('rename session'))
   }
 }
 
@@ -1479,6 +1585,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     titleRequests.add(controller)
   }
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
+  setSessionStreaming(sessionId, true)
   let reply = initial
   let frame = 0
   const flush = () => {
@@ -1611,6 +1718,7 @@ const events = streamMessage(
     streamFlushes.delete(sessionId)
     cancelAnimationFrame(frame)
     updateReply(sessionId, reply)
+    setSessionStreaming(sessionId, false)
     set((state) => ({
       streaming: Object.fromEntries(
         Object.entries(state.streaming).filter(([id]) => id !== sessionId)

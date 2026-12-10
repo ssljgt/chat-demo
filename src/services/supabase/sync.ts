@@ -1,6 +1,7 @@
 import * as db from '../chat/db.js'
 
 import { supabase, isSupabaseConfigured } from './client.js'
+import { planBackfill, settleUploadStatus } from '../chat/syncPlan.js'
 import type { Session, Message, SessionSummary } from '../chat/types.js'
 
 /** 同步状态 */
@@ -12,6 +13,17 @@ const retryTasks = new Map<string, ReturnType<typeof setTimeout>>()
 const retryAttempts = new Map<string, number>()
 /** 正在强制刷新的会话，暂停普通云端同步 */
 const pausedSessions = new Set<string>()
+/** 当前页面里真正在生成回复的会话；只有这些需要节流，避免上传半截回复 */
+const liveStreams = new Set<string>()
+
+/** 由聊天层在开始/结束流式回复时调用。 */
+export const setSessionStreaming = (sessionId: string, streaming: boolean): void => {
+  if (streaming) {
+    liveStreams.add(sessionId)
+  } else {
+    liveStreams.delete(sessionId)
+  }
+}
 
 /** 写入云端同步诊断；诊断失败绝不影响正常同步 */
 const writeSyncDiagnostic = async (
@@ -46,16 +58,12 @@ const writeSyncDiagnostic = async (
 /** 流式回复期间的同步间隔 */
 const STREAM_SYNC_INTERVAL = 10_000
 
-/** 判断会话是否仍有正在生成的回复 */
-const isSessionStreaming = (session: Session) =>
-  session.messages.some(
-    (message) =>
-      message.role === 'assistant' &&
-      (message.status === 'pending' || message.status === 'streaming')
-  )
-
-/** 将本地消息转换为数据库记录 */
-const getMessagePayload = (message: Message) => {
+/**
+ * 将本地消息转换为数据库记录。
+ * liveStream 为 true 时保留原始状态（正在生成的回复照实上传）；
+ * 否则残留的 pending / streaming 按已停止上传，见 settleUploadStatus。
+ */
+const getMessagePayload = (message: Message, liveStream: boolean) => {
   if (message.role === 'user') {
     return {
       id: message.id,
@@ -87,7 +95,7 @@ const getMessagePayload = (message: Message) => {
       search: message.search,
       latestReminder: message.latestReminder,
       prefix: message.prefix,
-      status: message.status,
+      status: liveStream ? message.status : settleUploadStatus(message.status),
       stopReason: message.stopReason,
       stopDetails: message.stopDetails,
       usage: message.usage,
@@ -168,6 +176,8 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
         const session = await db.loadSession(sessionId)
 
         if (!session) {
+          // 本地会话已删除：清掉遗留任务，避免每次启动都重新读取。
+          await db.clearMessageSyncQueue(sessionId)
           queuedSessions.delete(sessionId)
           return
         }
@@ -184,7 +194,7 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
         }
 
         // 流式生成时节流，但任务始终留在 IndexedDB。
-        if (isSessionStreaming(session)) {
+        if (liveStreams.has(sessionId)) {
           const lastSync = lastSyncAt.get(sessionId) ?? 0
           const remaining = STREAM_SYNC_INTERVAL - (Date.now() - lastSync)
 
@@ -220,7 +230,7 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
         }
 
         const row = {
-          ...getMessagePayload(message),
+          ...getMessagePayload(message, liveStreams.has(sessionId)),
           conversation_id: sessionId,
         }
 
@@ -234,6 +244,9 @@ const runQueuedSync = (sessionId: string): Promise<void> => {
         if (data?.id !== message.id) {
           throw new Error(`云端未确认消息写入：${message.id}`)
         }
+
+        // 先记下已上传，再清任务：中途失败时任务仍在队列里，下次会重传（upsert 幂等）。
+        await db.markMessagesSynced(sessionId, [item.messageId])
 
         // 服务端确认返回对应消息 ID 后，才尝试清除任务。
         // 若上传期间消息再次变化，revision 不匹配，任务会保留并优先重传。
@@ -666,4 +679,131 @@ export const loadCloudMessageSequences = async (
   }
 
   return sequences
+}
+
+/** 读取云端会话已有的消息 ID；补传时用它判断哪些本地消息还缺。 */
+export const loadCloudMessageIds = async (
+  conversationId: string
+): Promise<Set<string>> => {
+  const ids = new Set<string>()
+  if (!isSupabaseConfigured) {return ids}
+
+  for (let from = 0; ; from += CLOUD_PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from('messages')
+      .select('id')
+      .eq('conversation_id', conversationId)
+      .order('id', { ascending: true })
+      .range(from, from + CLOUD_PAGE_SIZE - 1)
+
+    if (error) {throw error}
+
+    const batch = data ?? []
+    for (const row of batch) {ids.add(String(row.id))}
+    if (batch.length < CLOUD_PAGE_SIZE) {break}
+  }
+
+  return ids
+}
+
+/** 云端登录状态；offline 表示请求没能完成（断网/超时），不能当成未登录。 */
+export type CloudSignInState = 'signed-in' | 'signed-out' | 'offline'
+
+export const checkCloudSignIn = async (): Promise<CloudSignInState> => {
+  if (!isSupabaseConfigured) {return 'signed-out'}
+
+  try {
+    const { data, error } = await supabase.auth.getUser()
+
+    if (!error) {
+      return data.user ? 'signed-in' : 'signed-out'
+    }
+
+    // auth-js 把网络失败包装成 AuthRetryableFetchError；令牌过期等才算未登录。
+    const retryable =
+      (error as { name?: string }).name === 'AuthRetryableFetchError' ||
+      (error as { status?: number }).status === 0
+
+    return retryable ? 'offline' : 'signed-out'
+  } catch {
+    return 'offline'
+  }
+}
+
+export type BackfillOutcome = {
+  /** 本次实际写入云端的消息数 */
+  uploaded: number
+  /** 对比云端后仍缺失、需要上传的消息数 */
+  missing: number
+  /** 处理结束后仍未完成的消息数；大于 0 表示上传失败，任务仍保留在队列 */
+  remaining: number
+}
+
+/**
+ * 补传单个会话：先对比云端已有消息 ID，已在云端的只记为已同步，
+ * 只上传本地独有（或上次没传完）的消息，最后返回仍有待重试的数量。
+ *
+ * 这是「手机上只存在本地 IndexedDB 的消息」的恢复入口：只要本地还在，
+ * 运行一次即可补齐云端，且不会重复上传已经在云端的消息。
+ */
+export const backfillSession = async (
+  session: Session
+): Promise<BackfillOutcome> => {
+  const empty: BackfillOutcome = { uploaded: 0, missing: 0, remaining: 0 }
+  if (!isSupabaseConfigured) {return empty}
+
+  // 快速路径：本地所有消息都已有上传记录、队列也空了，就不必再去问云端。
+  // 这一步只读 IndexedDB，避免每次启动对每个会话都发一次查询。
+  if (session.messages.length > 0) {
+    const syncedIds = await db.loadSyncedMessageIds(session.id)
+    const allSynced = session.messages.every((message) => syncedIds.has(message.id))
+
+    if (allSynced) {
+      const queued = await db.loadMessageSyncQueue(session.id)
+      if (queued.length === 0) {
+        return empty
+      }
+    }
+  }
+
+  const cloudIds = await loadCloudMessageIds(session.id)
+  const plan = planBackfill(
+    session.messages.map((message) => message.id),
+    cloudIds
+  )
+
+  // 本地状态仍是 pending / streaming 的消息多半是页面被杀留下的残影，
+  // 需要在云端纠正为 stopped，因此不标记为已同步，留给下面的入队逻辑。
+  const unsettled = new Set(
+    session.messages
+      .filter(
+        (message) =>
+          message.role === 'assistant' &&
+          (message.status === 'pending' || message.status === 'streaming')
+      )
+      .map((message) => message.id)
+  )
+
+  // 云端已有的消息直接标记，避免下次启动重复上传。
+  await db.markMessagesSynced(
+    session.id,
+    plan.synced.filter((messageId) => !unsettled.has(messageId))
+  )
+
+  // 补传前先入队：缺失的消息、以及上次没传完的任务。
+  await db.ensureSessionMessagesQueued(session)
+  const before = (await db.loadMessageSyncQueue(session.id)).length
+
+  if (before === 0) {
+    return { uploaded: 0, missing: plan.missing.length, remaining: 0 }
+  }
+
+  await syncSession(session)
+
+  const remaining = (await db.loadMessageSyncQueue(session.id)).length
+  return {
+    uploaded: Math.max(0, before - remaining),
+    missing: plan.missing.length,
+    remaining,
+  }
 }
